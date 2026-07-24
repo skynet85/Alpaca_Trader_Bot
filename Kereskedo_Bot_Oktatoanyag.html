@@ -1,0 +1,795 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+<meta charset="utf-8">
+<title>Kereskedő Bot — Oktatóanyag</title>
+<style>
+  :root{
+    --tinta:#1a1f2e; --halvany:#5b6479; --keret:#dde2ea; --hatter:#fff;
+    --kiemel:#0b5fff; --zold:#0a8f4d; --piros:#d92d20; --sarga:#b25e09;
+    --doboz:#f6f8fc;
+  }
+  *{box-sizing:border-box}
+  body{
+    font-family:'Segoe UI',system-ui,-apple-system,sans-serif;
+    color:var(--tinta); background:#eef1f6; margin:0; padding:24px;
+    line-height:1.65; font-size:16px;
+  }
+  .lap{
+    max-width:860px; margin:0 auto 26px; background:var(--hatter);
+    padding:52px 62px; border-radius:10px; box-shadow:0 2px 18px rgba(20,30,60,.10);
+  }
+  h1{font-size:2.1em; margin:0 0 6px; letter-spacing:-.5px}
+  h2{font-size:1.5em; margin:2.2em 0 .5em; padding-bottom:.28em;
+     border-bottom:2px solid var(--keret); letter-spacing:-.3px}
+  h3{font-size:1.14em; margin:1.7em 0 .4em; color:#2a3348}
+  p{margin:.7em 0}
+  .alcim{color:var(--halvany); font-size:1.1em; margin:0 0 26px}
+  .fej{border-left:4px solid var(--kiemel); padding-left:16px; margin-bottom:34px}
+
+  .fogalom{background:var(--doboz); border:1px solid var(--keret);
+    border-radius:8px; padding:14px 18px; margin:16px 0}
+  .fogalom b{color:var(--kiemel)}
+  .fontos{border-left:4px solid var(--sarga); background:#fffaf2;
+    padding:14px 18px; margin:18px 0; border-radius:0 8px 8px 0}
+  .veszely{border-left:4px solid var(--piros); background:#fff5f4;
+    padding:14px 18px; margin:18px 0; border-radius:0 8px 8px 0}
+  .jo{border-left:4px solid var(--zold); background:#f2fbf6;
+    padding:14px 18px; margin:18px 0; border-radius:0 8px 8px 0}
+
+  table{width:100%; border-collapse:collapse; margin:16px 0; font-size:.94em}
+  th,td{border:1px solid var(--keret); padding:8px 11px; text-align:left}
+  th{background:var(--doboz); font-weight:600}
+  td.szam{text-align:right; font-variant-numeric:tabular-nums}
+  .zold{color:var(--zold); font-weight:600}
+  .piros{color:var(--piros); font-weight:600}
+
+  code{background:#eef1f7; padding:2px 6px; border-radius:4px;
+    font-family:'Consolas',monospace; font-size:.9em}
+  .abra{margin:22px 0; text-align:center}
+  .abra svg{max-width:100%; height:auto}
+  .abra figcaption{color:var(--halvany); font-size:.88em; margin-top:8px}
+
+  ol,ul{padding-left:22px} li{margin:.4em 0}
+  .tart a{color:var(--kiemel); text-decoration:none}
+  .tart li{margin:.3em 0}
+  .oldalszam{color:var(--halvany); font-size:.82em; text-align:right;
+    margin-top:32px; border-top:1px solid var(--keret); padding-top:8px}
+  @media print{
+    body{background:#fff; padding:0}
+    .lap{box-shadow:none; margin:0; padding:34px 40px; page-break-after:always;
+         border-radius:0; max-width:none}
+    h2{page-break-after:avoid}
+  }
+</style>
+</head>
+<body>
+
+<!-- ===== 1 ===== -->
+<div class="lap">
+  <div class="fej">
+    <h1>A Kereskedő Bot — érthetően</h1>
+    <p class="alcim">Mit csinál a rendszered, miért csinálja, és mit jelentenek a szakszavak</p>
+  </div>
+
+  <p>Ez az anyag azt magyarázza el, <b>mi történik</b>, amikor a botod fut. Minden fontos
+  kereskedési szakkifejezést megtalálsz benne — de úgy, hogy előbb elmagyarázom, mit jelent.</p>
+
+  <h2>Tartalom</h2>
+  <ol class="tart">
+    <li><a href="#alap">Az alapok — long, short, és mi az a pozíció</a></li>
+    <li><a href="#lanc">A döntési lánc — mi történik egy ciklusban</a></li>
+    <li><a href="#indikator">Az indikátorok — mit mér a bot</a></li>
+    <li><a href="#pontozo">A pontozó rendszer — hogyan születik a jelzés</a></li>
+    <li><a href="#ab">Az A/B kísérlet — szabály kontra mesterséges intelligencia</a></li>
+    <li><a href="#kockazat">Kockázatkezelés — a rendszer szíve</a></li>
+    <li><a href="#kilepes">Kilépések — stop, cél, trailing</a></li>
+    <li><a href="#guard">A védelmi rétegek — mikor NEM kereskedik</a></li>
+    <li><a href="#kripto">Kriptó és részvény — mi a különbség</a></li>
+    <li><a href="#meres">A mérőeszközök — honnan tudod, hogy működik-e</a></li>
+    <li><a href="#tanulsag">Amit eddig a valós adat mutat</a></li>
+    <li><a href="#szotar">Szótár</a></li>
+  </ol>
+
+  <h2>Egy mondatban</h2>
+  <div class="jo">
+    <p style="margin:0"><b>A bot óránként megnézi a kiválasztott termékek árfolyamát,
+    hat matematikai szabállyal eldönti, van-e érdemes belépési lehetőség, egy mesterséges
+    intelligencia megvétózhatja, majd ha minden zöld, beküld egy megbízást — automatikus
+    veszteség-korláttal.</b></p>
+  </div>
+
+  <p>A hangsúly az utolsó félmondaton van. A rendszer legfontosabb része nem az, hogy
+  <i>mikor lép be</i>, hanem hogy <b>mennyit kockáztat</b> és <b>mikor száll ki</b>.</p>
+
+  <div class="oldalszam">1</div>
+</div>
+
+<!-- ===== 2 ===== -->
+<div class="lap" id="alap">
+  <h2>1. Az alapok</h2>
+
+  <div class="fogalom">
+    <p style="margin:0"><b>Pozíció</b> — amikor megveszel vagy eladsz valamit, és „bent vagy" a
+    piacon. Amíg nem zárod le, a pozíciód értéke percről percre változik.</p>
+  </div>
+
+  <h3>Long és short — a két irány</h3>
+  <p><b>Long (vétel):</b> megveszed a papírt, mert azt várod, hogy <b>emelkedik</b>.
+  Olcsón veszel, drágán adsz el. Ez az, amit mindenki ismer.</p>
+
+  <p><b>Short (eladás):</b> olyat adsz el, amid nincs — a brókertől kölcsönzöd —, mert azt
+  várod, hogy <b>esik</b>. Drágán adsz el, olcsón veszed vissza. A különbség a nyereséged.</p>
+
+  <div class="abra">
+  <svg viewBox="0 0 700 200" xmlns="http://www.w3.org/2000/svg">
+    <text x="10" y="20" font-size="13" font-weight="600" fill="#0a8f4d">LONG (vétel) — emelkedésre játszol</text>
+    <line x1="20" y1="85" x2="330" y2="85" stroke="#dde2ea"/>
+    <polyline points="30,75 90,70 150,55 210,45 280,32" fill="none" stroke="#0a8f4d" stroke-width="2.5"/>
+    <circle cx="30" cy="75" r="5" fill="#0a8f4d"/><text x="18" y="98" font-size="11">veszel</text>
+    <circle cx="280" cy="32" r="5" fill="#0a8f4d"/><text x="258" y="24" font-size="11">eladsz</text>
+    <text x="120" y="120" font-size="11" fill="#0a8f4d">nyereség = eladási − vételi ár</text>
+
+    <text x="390" y="20" font-size="13" font-weight="600" fill="#d92d20">SHORT (eladás) — esésre játszol</text>
+    <line x1="390" y1="85" x2="690" y2="85" stroke="#dde2ea"/>
+    <polyline points="400,35 450,45 510,58 570,70 640,80" fill="none" stroke="#d92d20" stroke-width="2.5"/>
+    <circle cx="400" cy="35" r="5" fill="#d92d20"/><text x="380" y="27" font-size="11">eladsz</text>
+    <circle cx="640" cy="80" r="5" fill="#d92d20"/><text x="620" y="100" font-size="11">visszaveszed</text>
+    <text x="470" y="125" font-size="11" fill="#d92d20">nyereség = eladási − visszavételi ár</text>
+    <text x="20" y="165" font-size="11.5" fill="#5b6479">A botod MINDKETTŐT tudja részvényen. Kriptón csak long — ott nem lehet shortolni.</text>
+    <text x="20" y="185" font-size="11.5" fill="#5b6479">A short kockázatosabb: elméletben végtelen a veszteség, mert az ár korlátlanul emelkedhet.</text>
+  </svg>
+  </div>
+
+  <h3>Stop-loss és take-profit — a két kilépési pont</h3>
+  <p>Amikor a bot belép, <b>azonnal megmondja, hol száll ki</b> — mindkét irányban:</p>
+
+  <div class="fogalom">
+    <p><b>Stop-loss (stop)</b> — a veszteség-korlát. „Ha idáig megy ellenem, kiszállok."
+    Ez a legfontosabb szám az egész kereskedésben. Nélküle egyetlen rossz trade elviheti
+    a számlát.</p>
+    <p style="margin-bottom:0"><b>Take-profit (cél)</b> — a nyereség-realizálás.
+    „Ha idáig megy mellettem, beszedem."</p>
+  </div>
+
+  <div class="fontos">
+    <p style="margin:0">Ezek a megbízások <b>a brókernél ülnek</b>, nem a te gépeden.
+    Ezért akkor is működnek, ha az app le van állítva, lefagy, vagy elmegy az internet.
+    Ez tudatos tervezés — a védelem nem függhet attól, hogy fut-e a program.</p>
+  </div>
+
+  <div class="oldalszam">2</div>
+</div>
+
+<!-- ===== 3 ===== -->
+<div class="lap">
+  <h2>Az R — a kereskedő mértékegysége</h2>
+
+  <p>Ez a legfontosabb fogalom az egész anyagban. Az <b>R</b> azt jelenti:
+  <b>„egységnyi kockázat"</b> — az a pénz, amit egy trade-en elveszítenél, ha a stop bekövetkezik.</p>
+
+  <div class="abra">
+  <svg viewBox="0 0 700 260" xmlns="http://www.w3.org/2000/svg">
+    <line x1="70" y1="200" x2="660" y2="200" stroke="#d92d20" stroke-width="2" stroke-dasharray="6 4"/>
+    <text x="70" y="218" font-size="12" fill="#d92d20" font-weight="600">STOP — 293,68 $</text>
+    <text x="560" y="218" font-size="12" fill="#d92d20">−1R = −95 $</text>
+
+    <line x1="70" y1="140" x2="660" y2="140" stroke="#1a1f2e" stroke-width="2"/>
+    <text x="70" y="133" font-size="12" font-weight="600">BELÉPÉS — 294,82 $</text>
+    <text x="590" y="133" font-size="12" fill="#5b6479">0R</text>
+
+    <line x1="70" y1="45" x2="660" y2="45" stroke="#0a8f4d" stroke-width="2" stroke-dasharray="6 4"/>
+    <text x="70" y="38" font-size="12" fill="#0a8f4d" font-weight="600">CÉL — 297,11 $</text>
+    <text x="560" y="38" font-size="12" fill="#0a8f4d">+2R = +192 $</text>
+
+    <path d="M 400 140 L 400 200" stroke="#d92d20" stroke-width="1.5" marker-end="url(#ny)"/>
+    <path d="M 430 140 L 430 45" stroke="#0a8f4d" stroke-width="1.5" marker-end="url(#nyz)"/>
+    <text x="345" y="175" font-size="11" fill="#d92d20">1R</text>
+    <text x="437" y="95" font-size="11" fill="#0a8f4d">2R</text>
+    <defs>
+      <marker id="ny" markerWidth="8" markerHeight="8" refX="4" refY="4" orient="auto">
+        <path d="M0,0 L8,4 L0,8 z" fill="#d92d20"/></marker>
+      <marker id="nyz" markerWidth="8" markerHeight="8" refX="4" refY="4" orient="auto">
+        <path d="M0,0 L8,4 L0,8 z" fill="#0a8f4d"/></marker>
+    </defs>
+    <text x="70" y="245" font-size="11.5" fill="#5b6479">Valós példa a te naplódból: IWM long, 84 darab. A kockázat 95 $, a cél 192 $ — arány 1:2.</text>
+  </svg>
+  </div>
+
+  <p>Miért jó ez? Mert így <b>összehasonlíthatóvá válik minden trade</b>, függetlenül attól,
+  mekkora pozíció volt. Egy +2R nyereség egy 84 darabos IWM-en és egy 0,01 BTC-n
+  ugyanazt jelenti: <i>kétszer annyit nyertél, mint amennyit kockáztattál</i>.</p>
+
+  <h3>Miért fontos az 1:2 arány?</h3>
+  <p>Ha minden nyerőd +2R és minden vesztesed −1R, akkor <b>elég a trade-ek harmadát eltalálnod</b>,
+  hogy nullán legyél. Ez a kereskedés alaptétele: <b>nem az számít, hányszor van igazad,
+  hanem hogy mennyit nyersz, amikor igazad van, és mennyit veszítesz, amikor nincs.</b></p>
+
+  <table>
+    <tr><th>Találati arány</th><th>1:2 aránnyal</th><th>1:1 aránnyal</th></tr>
+    <tr><td>33%</td><td class="szam">nulla</td><td class="szam piros">veszteséges</td></tr>
+    <tr><td>40%</td><td class="szam zold">nyereséges</td><td class="szam piros">veszteséges</td></tr>
+    <tr><td>50%</td><td class="szam zold">jól nyereséges</td><td class="szam">nulla</td></tr>
+  </table>
+
+  <div class="oldalszam">3</div>
+</div>
+
+<!-- ===== 4 ===== -->
+<div class="lap" id="lanc">
+  <h2>2. A döntési lánc</h2>
+  <p>Ez történik minden ciklusban, minden terméknél. Nyolc lépés, és bármelyiken elbukhat:</p>
+
+  <div class="abra">
+  <svg viewBox="0 0 700 430" xmlns="http://www.w3.org/2000/svg">
+    <style>
+      .b{fill:#f6f8fc;stroke:#dde2ea;stroke-width:1.5}
+      .t{font-size:12.5px;font-weight:600;fill:#1a1f2e}
+      .s{font-size:11px;fill:#5b6479}
+      .ny{stroke:#8a93a8;stroke-width:1.6;marker-end:url(#a)}
+    </style>
+    <defs><marker id="a" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#8a93a8"/></marker></defs>
+
+    <rect class="b" x="20" y="10" width="200" height="44" rx="7"/>
+    <text class="t" x="34" y="30">1. Árfolyamadat</text>
+    <text class="s" x="34" y="46">gyertyák letöltése</text>
+
+    <rect class="b" x="20" y="72" width="200" height="44" rx="7"/>
+    <text class="t" x="34" y="92">2. Indikátorok</text>
+    <text class="s" x="34" y="108">SMA, RSI, MACD, ATR, ADX</text>
+
+    <rect class="b" x="20" y="134" width="200" height="44" rx="7"/>
+    <text class="t" x="34" y="154">3. Trigger</text>
+    <text class="s" x="34" y="170">MACD-kereszteződés?</text>
+
+    <rect class="b" x="20" y="196" width="200" height="44" rx="7" style="fill:#eef4ff;stroke:#0b5fff"/>
+    <text class="t" x="34" y="216">4. Pontozás (0–6)</text>
+    <text class="s" x="34" y="232">hat szabály szavaz</text>
+
+    <rect class="b" x="20" y="258" width="200" height="44" rx="7"/>
+    <text class="t" x="34" y="278">5. LLM-vétó</text>
+    <text class="s" x="34" y="294">az MI megvétózhatja</text>
+
+    <rect class="b" x="20" y="320" width="200" height="44" rx="7" style="fill:#fffaf2;stroke:#b25e09"/>
+    <text class="t" x="34" y="340">6. Védelmi rétegek</text>
+    <text class="s" x="34" y="356">piac nyitva? napi limit?</text>
+
+    <line class="ny" x1="120" y1="54" x2="120" y2="70"/>
+    <line class="ny" x1="120" y1="116" x2="120" y2="132"/>
+    <line class="ny" x1="120" y1="178" x2="120" y2="194"/>
+    <line class="ny" x1="120" y1="240" x2="120" y2="256"/>
+    <line class="ny" x1="120" y1="302" x2="120" y2="318"/>
+
+    <rect class="b" x="330" y="196" width="200" height="44" rx="7" style="fill:#f2fbf6;stroke:#0a8f4d"/>
+    <text class="t" x="344" y="216">7. Pozícióméret</text>
+    <text class="s" x="344" y="232">hány darab? kockázat alapján</text>
+
+    <rect class="b" x="330" y="258" width="200" height="44" rx="7"/>
+    <text class="t" x="344" y="278">8. Rangsor</text>
+    <text class="s" x="344" y="294">a legjobb pontszámúak lépnek</text>
+
+    <rect class="b" x="330" y="320" width="200" height="44" rx="7" style="fill:#eef4ff;stroke:#0b5fff"/>
+    <text class="t" x="344" y="340">MEGBÍZÁS</text>
+    <text class="s" x="344" y="356">stop + cél a brókernél</text>
+
+    <path d="M 220 342 L 275 342 L 275 218 L 328 218" class="ny" fill="none"/>
+    <line class="ny" x1="430" y1="240" x2="430" y2="256"/>
+    <line class="ny" x1="430" y1="302" x2="430" y2="318"/>
+
+    <text class="s" x="330" y="30" font-size="11.5">Bármelyik lépés</text>
+    <text class="s" x="330" y="48" font-size="11.5">megállíthatja a folyamatot —</text>
+    <text class="s" x="330" y="66" font-size="11.5">ilyenkor a döntés: KIVÁRÁS.</text>
+    <text class="s" x="330" y="94" font-size="11.5">A legtöbb ciklus itt ér véget,</text>
+    <text class="s" x="330" y="112" font-size="11.5">és ez teljesen normális:</text>
+    <text class="s" x="330" y="130" font-size="11.5">a nem-kereskedés is döntés.</text>
+
+    <text class="s" x="20" y="400" font-size="11.5">A te adataidon: 2470 vizsgálatból 209 esetben sült el a trigger (8,5%),</text>
+    <text class="s" x="20" y="418" font-size="11.5">és ebből 5 lett tényleges belépés. A szűrők nagyon szigorúak.</text>
+  </svg>
+  </div>
+
+  <div class="oldalszam">4</div>
+</div>
+
+<!-- ===== 5 ===== -->
+<div class="lap" id="indikator">
+  <h2>3. Az indikátorok</h2>
+  <p>Az indikátor egy képlet, ami az árfolyamból számol valamit. Mind <b>visszafelé néz</b> —
+  egyik sem jósol, csak összefoglalja, mi történt eddig.</p>
+
+  <h3>SMA — mozgóátlag <span style="color:#5b6479;font-weight:400">(Simple Moving Average)</span></h3>
+  <p>Az elmúlt N gyertya átlagára. Az <b>SMA50</b> az utolsó 50, az <b>SMA200</b> az utolsó 200
+  gyertyáé. Ha az ár az átlag <b>felett</b> van, az emelkedő trendet jelez; ha alatta, esőt.
+  Ez a bot legegyszerűbb trendmérője.</p>
+
+  <h3>RSI — relatív erő <span style="color:#5b6479;font-weight:400">(0–100 skála)</span></h3>
+  <p>Azt méri, mennyire „elszaladt" az ár. <b>70 felett túlvett</b> (túl sokat emelkedett
+  rövid idő alatt), <b>30 alatt túladott</b>. A bot ezt szűrőként használja: nem vesz olyat,
+  ami már túlvett.</p>
+
+  <h3>MACD — a trigger <span style="color:#5b6479;font-weight:400">(két mozgóátlag különbsége)</span></h3>
+  <p>Ez indítja el az egész folyamatot. A MACD két vonalból áll; amikor a gyorsabb
+  <b>keresztezi</b> a lassabbat, az irányváltást jelez. <b>Kereszteződés nélkül a bot rá sem néz
+  a többi szabályra.</b></p>
+
+  <div class="abra">
+  <svg viewBox="0 0 700 150" xmlns="http://www.w3.org/2000/svg">
+    <polyline points="30,100 90,85 150,70 210,50 270,40 330,45 390,60 450,75 510,85 570,95 640,100"
+      fill="none" stroke="#0b5fff" stroke-width="2.5"/>
+    <polyline points="30,90 90,88 150,82 210,72 270,62 330,58 390,62 450,70 510,80 570,88 640,95"
+      fill="none" stroke="#b25e09" stroke-width="2" stroke-dasharray="5 3"/>
+    <circle cx="196" cy="56" r="7" fill="none" stroke="#0a8f4d" stroke-width="2.5"/>
+    <text x="150" y="35" font-size="11" fill="#0a8f4d" font-weight="600">↑ vételi kereszt</text>
+    <circle cx="392" cy="61" r="7" fill="none" stroke="#d92d20" stroke-width="2.5"/>
+    <text x="400" y="45" font-size="11" fill="#d92d20" font-weight="600">↓ eladási kereszt</text>
+    <text x="30" y="130" font-size="11" fill="#0b5fff">— MACD vonal</text>
+    <text x="150" y="130" font-size="11" fill="#b25e09">- - signal vonal</text>
+    <text x="290" y="130" font-size="11" fill="#5b6479">A metszéspont a jelzés pillanata.</text>
+  </svg>
+  </div>
+
+  <h3>ATR — a volatilitás mérője <span style="color:#5b6479;font-weight:400">(Average True Range)</span></h3>
+  <p><b>Ez a legfontosabb indikátor a rendszeredben</b>, pedig nem ad jelzést. Azt mondja meg,
+  <b>mennyit szokott mozogni</b> egy termék egy gyertya alatt, dollárban.</p>
+  <p>Ebből számol a bot két dolgot: <b>hova tegye a stopot</b> (2× ATR-re a belépéstől) és
+  <b>hány darabot vegyen</b>. Egy nyugtalan papírnál automatikusan messzebb kerül a stop és
+  kevesebb darabot vesz — így a <b>kockázat dollárban ugyanaz marad</b>.</p>
+
+  <h3>ADX — van-e egyáltalán trend?</h3>
+  <p>0–100 skála. <b>20 felett</b> valódi trend van, alatta a piac oldalazik. Trendkövető
+  rendszert oldalazó piacon futtatni a legdrágább hiba — ez a szűrő véd ettől.</p>
+
+  <div class="oldalszam">5</div>
+</div>
+
+<!-- ===== 6 ===== -->
+<div class="lap" id="pontozo">
+  <h2>4. A pontozó rendszer</h2>
+  <p>A bot nem egyetlen jelre lép be. A modell neve <b>konfluencia</b> — több független
+  megerősítés egyszerre.</p>
+
+  <div class="fogalom">
+    <p style="margin:0"><b>Trigger + szavazatok:</b> előbb kell egy MACD-kereszteződés
+    (a <i>trigger</i>), és csak utána szavaz a hat szabály. Ha nincs kereszteződés, a bot
+    meg sem nézi a többit.</p>
+  </div>
+
+  <div class="abra">
+  <svg viewBox="0 0 700 300" xmlns="http://www.w3.org/2000/svg">
+    <rect x="20" y="10" width="660" height="40" rx="7" fill="#eef4ff" stroke="#0b5fff" stroke-width="1.5"/>
+    <text x="36" y="35" font-size="13" font-weight="600">TRIGGER: MACD-kereszteződés — enélkül nincs vizsgálat</text>
+
+    <g font-size="12">
+      <rect x="20" y="70" width="320" height="34" rx="6" fill="#f2fbf6" stroke="#0a8f4d"/>
+      <text x="34" y="92">✔ 1. Trend — az ár az SMA50 jó oldalán</text>
+      <rect x="20" y="112" width="320" height="34" rx="6" fill="#f2fbf6" stroke="#0a8f4d"/>
+      <text x="34" y="134">✔ 2. Nagy idősík — az SMA200 is egyetért</text>
+      <rect x="20" y="154" width="320" height="34" rx="6" fill="#f2fbf6" stroke="#0a8f4d"/>
+      <text x="34" y="176">✔ 3. ADX &gt; 20 — van valódi trend</text>
+      <rect x="360" y="70" width="320" height="34" rx="6" fill="#f2fbf6" stroke="#0a8f4d"/>
+      <text x="374" y="92">✔ 4. RSI — nem túlvett / túladott</text>
+      <rect x="360" y="112" width="320" height="34" rx="6" fill="#fff5f4" stroke="#d92d20"/>
+      <text x="374" y="134">✘ 5. Volumen — nincs átlag feletti forgalom</text>
+      <rect x="360" y="154" width="320" height="34" rx="6" fill="#f2fbf6" stroke="#0a8f4d"/>
+      <text x="374" y="176">✔ 6. Volatilitás egészséges sávban</text>
+    </g>
+
+    <rect x="20" y="205" width="660" height="46" rx="7" fill="#f6f8fc" stroke="#dde2ea" stroke-width="1.5"/>
+    <text x="36" y="225" font-size="13" font-weight="600">EREDMÉNY: 5 / 6 pont</text>
+    <text x="36" y="243" font-size="11.5" fill="#5b6479">A küszöb 4 — tehát ez a jelzés átmegy. 3 pontnál elbukna.</text>
+
+    <text x="20" y="278" font-size="11.5" fill="#5b6479">A küszöböt te állítod. Magasabb = kevesebb, de meggyőzőbb jelzés.</text>
+    <text x="20" y="295" font-size="11.5" fill="#5b6479">A te valós belépéseid mind 5/6 és 6/6 pontosak voltak.</text>
+  </svg>
+  </div>
+
+  <div class="fontos">
+    <p style="margin:0"><b>Fontos korlát, amit tudnod kell:</b> ez a hat szavazat
+    <b>nem hat független információ</b>. Az SMA50, az SMA200, a MACD és az RSI mind ugyanabból
+    a záróár-sorozatból számol. A méréseink szerint a trend- és az SMA200-szavazat
+    <b>0,63-mal korrelál</b> — vagyis gyakran ugyanazt mondják. Egy 6/6 pont tehát nem
+    hatszor erősebb jel, mint egy 3/6 — csak ugyanaz a trend-információ, erősebb egyetértéssel.</p>
+  </div>
+
+  <div class="oldalszam">6</div>
+</div>
+
+<!-- ===== 7 ===== -->
+<div class="lap" id="ab">
+  <h2>5. Az A/B kísérlet</h2>
+  <p>A rendszeredben <b>két különböző döntéshozó</b> fut párhuzamosan, és mindkettő
+  minden ciklusban naplózódik — hogy utólag eldönthesd, melyik jobb.</p>
+
+  <table>
+    <tr><th></th><th>„A" ág — a szabály</th><th>„B" ág — a mesterséges intelligencia</th></tr>
+    <tr><td><b>Mit néz</b></td><td>Számokat: ár, indikátorok</td><td>Híreket, szöveges kontextust</td></tr>
+    <tr><td><b>Kiszámítható?</b></td><td>Igen — ugyanaz a bemenet, ugyanaz a kimenet</td><td>Nem — ugyanarra mást válaszolhat</td></tr>
+    <tr><td><b>Visszamérhető?</b></td><td>Igen (backteszt)</td><td>Nem igazán</td></tr>
+    <tr><td><b>Szerepe</b></td><td>Ő <b>jelez</b></td><td>Ő <b>vétózhat</b></td></tr>
+  </table>
+
+  <h3>Hogyan működik a vétó?</h3>
+  <p>Az MI nem nyit pozíciót — csak <b>megakadályozhatja</b>. Három eset van:</p>
+
+  <table>
+    <tr><th>Helyzet</th><th>Mi történik</th></tr>
+    <tr><td>Az MI egyetért</td><td class="zold">a jelzés átmegy</td></tr>
+    <tr><td>Az MI óvatoskodik (KIVÁRÁS)</td><td>blokkol — <b>kivéve</b>, ha a pontszám ≥ 5</td></tr>
+    <tr><td>Az MI ellentétes irányt mond</td><td class="piros">blokkol</td></tr>
+    <tr><td>Az MI nem elérhető (hiba)</td><td class="zold">nincs vétó — a szabály dönt</td></tr>
+  </table>
+
+  <div class="fogalom">
+    <p style="margin:0"><b>Vétó-mentesség:</b> ha a szabály nagyon meggyőző (5/6 vagy 6/6 pont),
+    az MI puszta óvatoskodása nem állíthatja meg. Ezt azért építettük be, mert az első napon
+    az MI két tökéletes, 6/6 pontos jelzést vétózott meg — és nem volt rá jó indoka.</p>
+  </div>
+
+  <div class="fontos">
+    <p style="margin:0">Az MI értéke a rendszeredben <b>egyelőre bizonyítatlan</b>. Az első
+    napokon a szabály szinte csak shortolt, az MI szinte csak vett — ellentétes irányba
+    fogadtak. Hogy kinek volt igaza, azt csak több tucat trade után lehet megmondani.
+    Erre való a <code>compare.py</code>.</p>
+  </div>
+
+  <div class="oldalszam">7</div>
+</div>
+
+<!-- ===== 8 ===== -->
+<div class="lap" id="kockazat">
+  <h2>6. Kockázatkezelés — a rendszer szíve</h2>
+  <p>Ez a legfontosabb fejezet. A kereskedésben <b>nem a belépés dönt a túlélésről</b>,
+  hanem a méret és a veszteség-korlát.</p>
+
+  <h3>Hány darabot vegyen? — a kockázat-alapú méretezés</h3>
+  <p>A bot <b>nem</b> azt kérdezi, „mennyi pénzem van", hanem azt: <b>„mennyit vagyok hajlandó
+  elveszíteni ezen a trade-en?"</b> Alapból a tőke 1%-át.</p>
+
+  <div class="abra">
+  <svg viewBox="0 0 700 210" xmlns="http://www.w3.org/2000/svg">
+    <rect x="20" y="10" width="300" height="86" rx="8" fill="#f2fbf6" stroke="#0a8f4d" stroke-width="1.5"/>
+    <text x="36" y="32" font-size="12.5" font-weight="600">A) Kockázat-alapú méret</text>
+    <text x="36" y="52" font-size="11.5" fill="#5b6479">100 000 $ tőke × 1% = 1 000 $ kockázat</text>
+    <text x="36" y="70" font-size="11.5" fill="#5b6479">stop-távolság: 2 × ATR = 2,20 $/db</text>
+    <text x="36" y="88" font-size="12" font-weight="600">→ 454 darab</text>
+
+    <rect x="360" y="10" width="320" height="86" rx="8" fill="#fffaf2" stroke="#b25e09" stroke-width="1.5"/>
+    <text x="376" y="32" font-size="12.5" font-weight="600">B) Kitettség-limit</text>
+    <text x="376" y="52" font-size="11.5" fill="#5b6479">a tőke max. 25%-a egy pozícióba</text>
+    <text x="376" y="70" font-size="11.5" fill="#5b6479">25 000 $ ÷ 294 $ = 85 db</text>
+    <text x="376" y="88" font-size="12" font-weight="600">→ 85 darab</text>
+
+    <rect x="150" y="120" width="400" height="46" rx="8" fill="#eef4ff" stroke="#0b5fff" stroke-width="2"/>
+    <text x="172" y="140" font-size="13" font-weight="600">A KISEBBIK NYER → 85 darab</text>
+    <text x="172" y="158" font-size="11.5" fill="#5b6479">Mindig a szigorúbb korlát érvényesül.</text>
+
+    <text x="20" y="195" font-size="11.5" fill="#5b6479">Ez a szabály valós hibát javított: egyszer egy pozíció a tőkéd 99,9%-át tette ki.</text>
+  </svg>
+  </div>
+
+  <h3>A védelem négy szintje</h3>
+  <table>
+    <tr><th>Szint</th><th>Mit korlátoz</th><th>Alapérték</th></tr>
+    <tr><td>1. Trade-kockázat</td><td>egy pozíción mennyit veszíthetsz</td><td class="szam">a tőke 1%-a</td></tr>
+    <tr><td>2. Kitettség-limit</td><td>egy pozíció mekkora lehet</td><td class="szam">a tőke 25%-a</td></tr>
+    <tr><td>3. Egyidejű pozíciók</td><td>hány trade futhat egyszerre</td><td class="szam">3 db</td></tr>
+    <tr><td>4. Napi limitek</td><td>mikor áll le a nap</td><td class="szam">±3–4% </td></tr>
+  </table>
+
+  <div class="fogalom">
+    <p style="margin:0"><b>Korreláció-szűrő</b> — a QQQ, SPY, IWM és DIA gyakorlatilag
+    <b>ugyanarra fogad</b> (mind amerikai index). Három ilyen pozíció nem diverzifikáció,
+    hanem háromszorozott azonos kockázat. A bot ezért egy csoportból csak egyet nyit.</p>
+  </div>
+
+  <div class="oldalszam">8</div>
+</div>
+
+<!-- ===== 9 ===== -->
+<div class="lap" id="kilepes">
+  <h2>7. A kilépések</h2>
+  <p>Belépni könnyű. A pénzt a kilépés csinálja.</p>
+
+  <h3>Trailing stop — a követő veszteség-korlát</h3>
+  <p>Ha a pozíció nyereségbe fordul, a bot <b>utánahúzza a stopot</b>. Így a nyereség egyre
+  jobban védve van, de a trade még futhat tovább.</p>
+
+  <div class="abra">
+  <svg viewBox="0 0 700 240" xmlns="http://www.w3.org/2000/svg">
+    <polyline points="40,180 120,165 200,140 280,120 360,95 440,80 520,70 600,58"
+      fill="none" stroke="#0b5fff" stroke-width="2.5"/>
+    <text x="40" y="30" font-size="12" font-weight="600" fill="#0b5fff">Az ár emelkedik →</text>
+
+    <line x1="40" y1="212" x2="200" y2="212" stroke="#d92d20" stroke-width="2"/>
+    <line x1="200" y1="185" x2="360" y2="185" stroke="#d92d20" stroke-width="2"/>
+    <line x1="360" y1="150" x2="520" y2="150" stroke="#d92d20" stroke-width="2"/>
+    <line x1="520" y1="125" x2="620" y2="125" stroke="#d92d20" stroke-width="2"/>
+    <line x1="200" y1="212" x2="200" y2="185" stroke="#d92d20" stroke-width="1" stroke-dasharray="3 2"/>
+    <line x1="360" y1="185" x2="360" y2="150" stroke="#d92d20" stroke-width="1" stroke-dasharray="3 2"/>
+    <line x1="520" y1="150" x2="520" y2="125" stroke="#d92d20" stroke-width="1" stroke-dasharray="3 2"/>
+    <text x="40" y="230" font-size="11.5" fill="#d92d20">…és a stop lépcsőzetesen utána — de SOHA nem lefelé.</text>
+
+    <circle cx="360" cy="95" r="5" fill="#0a8f4d"/>
+    <text x="300" y="80" font-size="11" fill="#0a8f4d" font-weight="600">+1R → breakeven</text>
+  </svg>
+  </div>
+
+  <div class="fogalom">
+    <p style="margin:0"><b>Breakeven</b> — amikor a nyereség eléri az 1R-t, a stop a
+    <b>belépési árra</b> ugrik. Innentől a trade a legrosszabb esetben is nullás.
+    „A nyerőből ne legyen vesztes."</p>
+  </div>
+
+  <h3>Napvégi zárás</h3>
+  <p>A bot a piaczárás előtt lezár mindent. Miért? Mert <b>a stop éjszaka nem véd</b>:
+  ha másnap az ár ugrással (angolul <b>gap</b>) nyit a stopod alatt, a veszteség sokkal
+  nagyobb lesz a tervezettnél.</p>
+
+  <div class="veszely">
+    <p style="margin:0"><b>Ez veled meg is történt.</b> Egy TSLA short pozíció bent ragadt
+    éjszakára, mert nem futott a bot. A tervezett veszteség −1R (−242 $) lett volna;
+    a valóság <b>−2,16R (−525 $)</b>. Ez az egy trade eltörölte a másik kettő nyereségét.</p>
+  </div>
+
+  <div class="oldalszam">9</div>
+</div>
+
+<!-- ===== 10 ===== -->
+<div class="lap" id="guard">
+  <h2>8. A védelmi rétegek</h2>
+  <p>Ezek <b>kemény szabályok</b> — nem szavazatok. Bármelyik önmagában megállítja a belépést.
+  A naplóban látod, melyik fogott meg egy jelzést.</p>
+
+  <table>
+    <tr><th>Védelem</th><th>Mit akadályoz meg</th></tr>
+    <tr><td><b>Piac zárva</b></td><td>Zárt piacon nincs értelmes ár. Ünnepnapot és fél napos zárást is ismer.</td></tr>
+    <tr><td><b>Kereskedési ablak</b></td><td>Csak 10:00–15:30 (New York). A nyitás és zárás körüli fél óra zajos, széles spreaddel.</td></tr>
+    <tr><td><b>Napi limit</b></td><td>Ha elérted a napi célt vagy a veszteség-korlátot, aznap nincs több belépés.</td></tr>
+    <tr><td><b>Meglévő pozíció</b></td><td>Ugyanabba a papírba nem lép be kétszer.</td></tr>
+    <tr><td><b>Pozíció-limit</b></td><td>Legfeljebb 3 pozíció egyszerre.</td></tr>
+    <tr><td><b>Korreláció</b></td><td>Egy csoportból (pl. amerikai indexek) csak egy pozíció.</td></tr>
+    <tr><td><b>Esemény-blackout</b></td><td>Gyorsjelentés (earnings) előtt 24 órával nem lép be — az eredményhirdetés gap-et okozhat.</td></tr>
+    <tr><td><b>Pánik-rezsim</b></td><td>Ha a VIX (félelemindex) nagyon magas, nem nyit új pozíciót.</td></tr>
+    <tr><td><b>Spread-szűrő</b></td><td>Ha a vételi és eladási ár túl távol van, a trade már induláskor veszteséges.</td></tr>
+    <tr><td><b>Eszköz-ellenőrzés</b></td><td>Shortolható-e egyáltalán? Van-e kölcsönözhető készlet?</td></tr>
+  </table>
+
+  <h3>Két fogalom, amit érdemes ismerni</h3>
+  <div class="fogalom">
+    <p><b>Spread</b> — a vételi (bid) és eladási (ask) ár közti különbség. Ez a piacra lépés
+    „belépődíja". Minden trade-en kétszer fizeted: be- és kiszálláskor.</p>
+    <p style="margin-bottom:0"><b>Slippage (csúszás)</b> — amikor a tényleges kötési árad
+    rosszabb a vártnál. Gyors piacon vagy nagy megbízásnál gyakori.</p>
+  </div>
+
+  <div class="fontos">
+    <p style="margin:0">A rendszered ezért <b>limit áras megbízást</b> használ piaci helyett:
+    így nem fizeted meg a teljes spreadet, vagy legalábbis <b>korlátozod a legrosszabb kötési árat</b>.
+    Napi 2–3 trade-nél ez a különbség nyereség és veszteség között.</p>
+  </div>
+
+  <div class="oldalszam">10</div>
+</div>
+
+<!-- ===== 11 ===== -->
+<div class="lap" id="kripto">
+  <h2>9. Kriptó és részvény</h2>
+  <p>Ugyanaz a stratégia fut mindkettőn — de a <b>keret</b> más.</p>
+
+  <table>
+    <tr><th></th><th>Részvény</th><th>Kriptó</th></tr>
+    <tr><td><b>Kereskedési idő</b></td><td>hétköznap 15:30–22:00 (magyar idő)</td><td class="zold">0–24, mindennap</td></tr>
+    <tr><td><b>Short lehetséges?</b></td><td class="zold">igen</td><td class="piros">nem — csak long</td></tr>
+    <tr><td><b>Mennyiség</b></td><td>egész darab</td><td class="zold">tört (0,0123 BTC)</td></tr>
+    <tr><td><b>Bracket megbízás</b></td><td class="zold">igen (stop + cél együtt)</td><td>nem — külön stop</td></tr>
+    <tr><td><b>Napvégi zárás</b></td><td>igen</td><td>nincs (nincs is napvége)</td></tr>
+    <tr><td><b>Minimum tőke</b></td><td>2 000 $ (margin számla)</td><td class="zold">gyakorlatilag nincs</td></tr>
+    <tr><td><b>Volatilitás</b></td><td>mérsékelt</td><td class="piros">jóval nagyobb</td></tr>
+  </table>
+
+  <div class="fogalom">
+    <p style="margin:0"><b>Bracket megbízás</b> — egyetlen megbízás, ami hármat tartalmaz:
+    a belépést, a stopot és a célt. Amelyik előbb teljesül a kettő közül, a másik automatikusan
+    törlődik. Kriptónál ez nem támogatott, ezért ott a stop külön megbízás.</p>
+  </div>
+
+  <div class="fontos">
+    <p style="margin:0"><b>Ha kis tőkével indulnál</b>, a kriptó az egyetlen technikailag
+    működő út: tört mennyiség miatt 1 000 $-ból is nyitható rendes kockázatkezelésű pozíció,
+    és nincs kereskedési idő-korlát. Cserébe a volatilitás nagyobb, és a stratégiád fele
+    (a short jelzések) nem érvényesül.</p>
+  </div>
+
+  <h3>Az automatikus váltás</h3>
+  <p>A bot figyeli, nyitva van-e a részvénypiac. Ha zárva, <b>magától kriptó módba vált</b> —
+  így a nap nagy részében is tud dolgozni. Ezt az oldalsávon kapcsolod.</p>
+
+  <div class="oldalszam">11</div>
+</div>
+
+<!-- ===== 12 ===== -->
+<div class="lap" id="meres">
+  <h2>10. A mérőeszközök</h2>
+  <p>Ez az, ami a rendszeredet megkülönbözteti a legtöbb amatőr botról:
+  <b>van mivel megmérni, hogy működik-e</b>.</p>
+
+  <table>
+    <tr><th>Eszköz</th><th>Mit csinál</th><th>Mikor használd</th></tr>
+    <tr><td><code>backtest.py</code></td><td>Lejátssza a stratégiát múltbeli adaton</td><td>Mielőtt bármit módosítasz</td></tr>
+    <tr><td><code>walkforward.py</code></td><td>Ellenőrzi, hogy nem csak a múltra illesztettél</td><td>Paraméter-hangolás után</td></tr>
+    <tr><td><code>compare.py</code></td><td>Összeveti a szabályt és az MI-t</td><td>30+ trade után</td></tr>
+    <tr><td><code>attribution.py</code></td><td>Megmondja, melyik szabály ér valamit</td><td>Pár hét adat után</td></tr>
+    <tr><td><code>simulator.py</code></td><td>Visszajátszás úgy, mintha most lenne</td><td>Megértéshez, kísérletezéshez</td></tr>
+  </table>
+
+  <div class="fogalom">
+    <p><b>Backteszt</b> — a stratégia lefuttatása múltbeli adaton. Megmondja, mit
+    <i>csinált volna</i>. Hasznos, de <b>nem jóslat</b>.</p>
+    <p style="margin-bottom:0"><b>Túlillesztés (overfitting)</b> — amikor a paramétereket
+    annyira a múltra hangolod, hogy a jövőben szétesik. Ez a backtesting legnagyobb csapdája.</p>
+  </div>
+
+  <h3>Walk-forward — a védelem a túlillesztés ellen</h3>
+  <div class="abra">
+  <svg viewBox="0 0 700 150" xmlns="http://www.w3.org/2000/svg">
+    <rect x="30" y="30" width="180" height="34" rx="5" fill="#eef4ff" stroke="#0b5fff"/>
+    <text x="60" y="52" font-size="12" font-weight="600">TANÍTÓ szakasz</text>
+    <rect x="215" y="30" width="90" height="34" rx="5" fill="#f2fbf6" stroke="#0a8f4d"/>
+    <text x="228" y="52" font-size="11" font-weight="600">TESZT</text>
+    <text x="30" y="82" font-size="11" fill="#5b6479">itt hangolsz</text>
+    <text x="215" y="82" font-size="11" fill="#5b6479">itt mérsz (nem látott adat)</text>
+
+    <rect x="230" y="100" width="180" height="34" rx="5" fill="#eef4ff" stroke="#0b5fff" opacity=".55"/>
+    <rect x="415" y="100" width="90" height="34" rx="5" fill="#f2fbf6" stroke="#0a8f4d" opacity=".55"/>
+    <text x="530" y="122" font-size="11.5" fill="#5b6479">…és így tovább, gördülve</text>
+  </svg>
+  </div>
+
+  <p>A lényeg: <b>csak a nem látott szakaszon mért eredmény számít</b>. Ha a tanító
+  szakaszon szép, a teszten viszont gyenge — akkor a stratégia nem általánosít, csak
+  a múltat memorizálta.</p>
+
+  <div class="oldalszam">12</div>
+</div>
+
+<!-- ===== 13 ===== -->
+<div class="lap" id="tanulsag">
+  <h2>11. Amit a valós adat mutat</h2>
+  <p>Nézzük meg őszintén az eddigi kereskedéseidet. Három zárt trade:</p>
+
+  <table>
+    <tr><th>Termék</th><th>Irány</th><th>Belépés</th><th>Kilépés</th><th>Eredmény</th><th>R</th></tr>
+    <tr><td>TSLA</td><td>SHORT</td><td class="szam">369,92</td><td class="szam">377,75</td>
+        <td class="szam piros">−524,61 $</td><td class="szam piros">−2,16R</td></tr>
+    <tr><td>IWM</td><td>LONG</td><td class="szam">294,82</td><td class="szam">296,26</td>
+        <td class="szam zold">+120,96 $</td><td class="szam zold">+1,26R</td></tr>
+    <tr><td>GLD</td><td>LONG</td><td class="szam">373,74</td><td class="szam">374,63</td>
+        <td class="szam zold">+58,74 $</td><td class="szam zold">+0,54R</td></tr>
+    <tr><th colspan="4">Összesen</th><th class="szam piros">−344,91 $</th><th></th></tr>
+  </table>
+
+  <h3>A két tanulság</h3>
+
+  <div class="veszely">
+    <p style="margin:0"><b>1. A vesztes túl nagy lett.</b> A TSLA tervezett vesztesége −1R
+    volt. A valóság −2,16R — <b>több mint kétszerese</b>. Nem a stratégia hibázott: a pozíció
+    éjszakára bent ragadt, mert nem futott semmi, ami lezárja. <b>A stop csak akkor véd,
+    ha valaki figyeli, vagy ha a brókernél ül.</b></p>
+  </div>
+
+  <div class="fontos">
+    <p style="margin:0"><b>2. A nyerők túl korán zárultak.</b> Az IWM +1,26R-nél,
+    a GLD +0,54R-nél zárt — pedig mindkettő célja +2R volt. Mindkettőt kézzel zártad,
+    egyszerre. Kereskedői nyelven ez a klasszikus hiba: <b>„levágod a nyerőket,
+    hagyod futni a vesztest"</b> — pontosan fordítva, mint kellene.</p>
+  </div>
+
+  <div class="jo">
+    <p style="margin:0"><b>És egy jó hír:</b> a belépések minősége rendben volt.
+    Mind az öt jelzés 5/6 vagy 6/6 pontos volt — a szabály nem szemetet adott.
+    A probléma a <b>végrehajtási fegyelemben</b> volt, nem a jelzésben. Ez jó hír,
+    mert ez javítható.</p>
+  </div>
+
+  <h3>Amit ebből tenni érdemes</h3>
+  <ol>
+    <li><b>Futtasd a headless botot</b> (<code>runner.py</code>) — böngészőtől függetlenül
+    kezeli a napvégi zárást és a trailing stopot.</li>
+    <li><b>Ne zárj kézzel tömegesen</b> — vagy bízol a rendszerben, vagy ne indítsd el.
+    A félig-automata a legrosszabb kombináció.</li>
+    <li><b>Gyűjts adatot.</b> Három trade statisztikailag nulla. 30+ kell, mielőtt
+    bármit is állíthatunk a stratégiáról.</li>
+  </ol>
+
+  <div class="oldalszam">13</div>
+</div>
+
+<!-- ===== 14 ===== -->
+<div class="lap" id="szotar">
+  <h2>12. Szótár</h2>
+
+  <table>
+    <tr><th>Kifejezés</th><th>Jelentés</th></tr>
+    <tr><td><b>ADX</b></td><td>Trenderő-mérő (0–100). 20 felett valódi trend van.</td></tr>
+    <tr><td><b>ATR</b></td><td>Átlagos mozgástartomány — mennyit szokott mozogni egy termék. A stop és a méret alapja.</td></tr>
+    <tr><td><b>Ask</b></td><td>Az eladási ár — ennyiért tudsz most venni.</td></tr>
+    <tr><td><b>Backteszt</b></td><td>A stratégia lefuttatása múltbeli adaton.</td></tr>
+    <tr><td><b>Bid</b></td><td>A vételi ár — ennyiért tudsz most eladni.</td></tr>
+    <tr><td><b>Bracket megbízás</b></td><td>Belépés + stop + cél egyben. Amelyik teljesül, a másik törlődik.</td></tr>
+    <tr><td><b>Breakeven</b></td><td>Nullszaldó. A stop a belépési árra húzva.</td></tr>
+    <tr><td><b>Drawdown</b></td><td>Visszaesés a csúcsról. „Mennyit veszítettél a legjobb állapothoz képest."</td></tr>
+    <tr><td><b>Earnings</b></td><td>Gyorsjelentés. Nagy, kiszámíthatatlan ármozgást okoz.</td></tr>
+    <tr><td><b>Gap</b></td><td>Ugrás az árban — a nyitás máshol van, mint az előző zárás. A stop ilyenkor nem véd.</td></tr>
+    <tr><td><b>Gyertya</b></td><td>Egy időszak ára: nyitó, záró, legmagasabb, legalacsonyabb.</td></tr>
+    <tr><td><b>Konfluencia</b></td><td>Több független jel egyidejű egyetértése.</td></tr>
+    <tr><td><b>Limit megbízás</b></td><td>Megadott áron (vagy jobban) teljesül. Lehet, hogy nem tölt be.</td></tr>
+    <tr><td><b>Long</b></td><td>Vételi pozíció — emelkedésre játszol.</td></tr>
+    <tr><td><b>MACD</b></td><td>Két mozgóátlag különbsége. A kereszteződése a bot triggere.</td></tr>
+    <tr><td><b>Margin</b></td><td>Hitelből kereskedés. Felnagyítja a nyereséget és a veszteséget is.</td></tr>
+    <tr><td><b>Market megbízás</b></td><td>Azonnali teljesülés a piaci áron. Mindig betölt, de fizeted a spreadet.</td></tr>
+    <tr><td><b>Papírkereskedés</b></td><td>Valódi árak, játékpénz. Kockázat nélküli gyakorlás.</td></tr>
+    <tr><td><b>Pozícióméret</b></td><td>Hány darabot veszel. A kockázatkezelés legfontosabb eszköze.</td></tr>
+    <tr><td><b>Profit factor</b></td><td>Nyereségek ÷ veszteségek. 1 felett nyereséges.</td></tr>
+    <tr><td><b>R</b></td><td>Egységnyi kockázat — amit a stopig veszíthetsz. Minden eredmény mértékegysége.</td></tr>
+    <tr><td><b>RSI</b></td><td>Relatív erő (0–100). 70 felett túlvett, 30 alatt túladott.</td></tr>
+    <tr><td><b>Sharpe-ráta</b></td><td>Hozam a vállalt ingadozáshoz képest. Magasabb = jobb.</td></tr>
+    <tr><td><b>Short</b></td><td>Eladási pozíció — esésre játszol.</td></tr>
+    <tr><td><b>Slippage</b></td><td>Csúszás — a tényleges kötési ár rosszabb a vártnál.</td></tr>
+    <tr><td><b>SMA</b></td><td>Egyszerű mozgóátlag. Trendirány-mérő.</td></tr>
+    <tr><td><b>Spread</b></td><td>A bid és ask közti különbség. A piacra lépés költsége.</td></tr>
+    <tr><td><b>Stop-loss</b></td><td>Automatikus veszteség-korlát.</td></tr>
+    <tr><td><b>Take-profit</b></td><td>Automatikus nyereség-realizálás.</td></tr>
+    <tr><td><b>Trailing stop</b></td><td>Követő stop — a nyereség irányába mozdul, visszafelé soha.</td></tr>
+    <tr><td><b>Túlillesztés</b></td><td>A múltra hangolt paraméterek, amik a jövőben nem működnek.</td></tr>
+    <tr><td><b>Volatilitás</b></td><td>Az árfolyam ingadozásának mértéke.</td></tr>
+    <tr><td><b>VIX</b></td><td>Félelemindex. Magas érték = pánik a piacon.</td></tr>
+  </table>
+
+  <div class="oldalszam">14</div>
+</div>
+
+<!-- ===== 15 ===== -->
+<div class="lap">
+  <h2>Összefoglalás — a hét legfontosabb mondat</h2>
+
+  <div class="jo"><p style="margin:0"><b>1.</b> A bot nem jósol. Trendet követ, és
+  minden belépésnél előre megmondja, hol száll ki.</p></div>
+
+  <div class="jo"><p style="margin:0"><b>2.</b> Nem az számít, hányszor van igazad,
+  hanem hogy mennyit nyersz akkor, és mennyit veszítesz máskor. Ezért mérünk R-ben.</p></div>
+
+  <div class="jo"><p style="margin:0"><b>3.</b> A pozícióméretet a kockázat határozza meg,
+  nem a rendelkezésre álló pénz. A szigorúbb korlát mindig nyer.</p></div>
+
+  <div class="jo"><p style="margin:0"><b>4.</b> A stop csak akkor véd, ha a brókernél ül,
+  vagy ha fut valami, ami figyeli. Éjszakára hagyott pozíción a gap átugorhatja.</p></div>
+
+  <div class="jo"><p style="margin:0"><b>5.</b> A védelmi rétegek fontosabbak a jelzésnél.
+  A legtöbb ciklus KIVÁRÁS-sal ér véget — ez nem hiba, hanem a rendszer működése.</p></div>
+
+  <div class="jo"><p style="margin:0"><b>6.</b> Minden végrehajtás pénzbe kerül (spread,
+  slippage). Napi 2–3 trade-nél ez a különbség nyereség és veszteség között.</p></div>
+
+  <div class="jo"><p style="margin:0"><b>7.</b> Amíg nincs 30+ trade adata, a stratégiáról
+  semmit nem tudsz. Az adatgyűjtés most fontosabb, mint bármilyen finomhangolás.</p></div>
+
+  <h2 style="margin-top:2em">Hol nézd meg, mi történik?</h2>
+  <table>
+    <tr><th>Hol</th><th>Mit látsz</th></tr>
+    <tr><td>Fő felület</td><td>Élő pozíciók, aktuális jelzések, pontszámok</td></tr>
+    <tr><td><code>dashboard.py</code></td><td>Előzmények, egyenleg-görbe, összes döntés</td></tr>
+    <tr><td><code>logs/trades_A.csv</code></td><td>Minden döntés indoklással</td></tr>
+    <tr><td><code>logs/megbizas_esemenyek.csv</code></td><td>Valós kötések, darabról darabra</td></tr>
+    <tr><td><code>logs/hibak.csv</code></td><td>Ha valami elromlott</td></tr>
+  </table>
+
+  <p style="margin-top:2.4em;color:#5b6479;font-size:.92em;border-top:1px solid #dde2ea;padding-top:14px">
+  <b>Fontos:</b> Ez az anyag a saját rendszered működését magyarázza, nem befektetési tanács.
+  A kereskedés kockázatos; éles tőke előtt hosszabb papírkereskedési időszak ajánlott.</p>
+
+  <div class="oldalszam">15</div>
+</div>
+
+</body>
+</html>

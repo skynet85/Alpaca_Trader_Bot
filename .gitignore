@@ -1,0 +1,27 @@
+# Titkos kulcsok - SOHA ne kerüljön verziókezelésbe
+.env
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# Futási naplók (lokális adat)
+logs/
+
+# Adatbázis (lokális perzisztencia)
+*.db
+
+# Node / frontend (ha a v2-t buildeled)
+node_modules/
+kereskedo_v2/frontend/dist/
+
+# LibreOffice / Excel átmeneti lock-fájlok
+.~lock.*#
+
+# Szerkesztő / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

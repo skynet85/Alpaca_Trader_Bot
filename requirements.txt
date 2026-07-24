@@ -1,0 +1,29 @@
+# Alpaca Kereskedő Bot — függőségek
+# Telepítés:  pip install -r requirements.txt
+#
+# FIGYELEM: a projekt venv-jében jelenleg NINCS telepítve a streamlit, a plotly
+# és a streamlit-autorefresh — az app.py/dashboard.py csak globális Python
+# környezetből fut. Ezzel a fájllal a venv teljessé tehető:
+#     venv\Scripts\activate
+#     pip install -r requirements.txt
+
+# --- Kereskedés és adat (a venv-ben telepített, rögzített verziók) ---
+alpaca-py==0.43.5
+pandas==3.0.3
+numpy==2.5.1
+requests==2.34.2
+python-dotenv==1.2.2
+
+# --- LLM ügynökök (connection.py -> LM Studio helyi szerver) ---
+# Az OpenAI SDK-t használjuk, de NEM az OpenAI felhőt: a base_url a helyi
+# LM Studio szerverre mutat, a kulcs dummy. Internet és OpenAI-fiók nem kell.
+openai>=1.40
+
+# --- Felület (app.py, dashboard.py) ---
+streamlit>=1.40
+plotly>=5.24
+streamlit-autorefresh>=1.0.1
+
+# --- Fejlesztés / tesztelés (opcionális) ---
+# pip install pytest
+pytest>=8.0
