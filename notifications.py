@@ -10,7 +10,6 @@
 #   TELEGRAM_CHAT_ID=...     (a saját chat-ed azonosítója)
 #   SMTP_HOST=smtp.gmail.com  SMTP_PORT=587  SMTP_USER=...  SMTP_PASS=...  SMTP_TO=...
 
-import os
 import smtplib
 import threading
 from email.mime.text import MIMEText

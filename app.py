@@ -24,12 +24,12 @@ from connection import ask_agent
 from assets import TRADABLE_ASSETS, KORRELACIOS_CSOPORTOK
 import crypto as cr
 import execution as ex
-from strategy import (add_indicators, session_ok, blackout_aktiv, uj_trailing_stop,
+from strategy import (add_indicators, session_ok, zaras_miatt_tiltott, uj_trailing_stop,
                       toke_szukseglet, napi_limitek, korrelacios_konfliktus,
                       profit_vedelem_stop, ervenyes_trailing_stop, tarthato_overnight,
                       tickre_kerekit, MAX_SCORE, NY_TZ, MAX_HOZAM_KORRELACIO)
 import pipeline as pl
-from data_sources import (macro_rezsim, earnings_datumok, earnings_blackout_dontes,
+from data_sources import (macro_rezsim, earnings_blackout_dontes,
                           szentiment_szoveg)
 import position_state as pstate
 import heartbeat
@@ -81,15 +81,10 @@ def get_macro_rezsim():
     return macro_rezsim()
 
 @st.cache_data(ttl=21600)
-def get_earnings(symbol):
-    return earnings_datumok(symbol, napok_elore=30)
-
-
-@st.cache_data(ttl=21600)
 def get_earnings_dontes(symbol, ts, ora_elotte=24):
     """FAIL-CLOSED earnings-döntés: (tiltva, indok).
 
-    A sima `get_earnings` üres listát ad "nincs esemény" ÉS "nem jött le az adat"
+    A sima dátumlista üres listát ad "nincs esemény" ÉS "nem jött le az adat"
     esetén is — a kettőt nem lehetett megkülönböztetni, ezért adathiba esetén a
     blackout NÉMÁN kikapcsolt. Ez a változat tilt, ha nem tudja az igazságot.
     """
@@ -140,10 +135,7 @@ def get_piac_allapot():
 def get_nyitott_poziciok():
     """Nyitott pozíciók {symbol: pozíció} formában. SZÁNDÉKOSAN nincs cache-elve:
     a duplikált belépés elkerüléséhez mindig friss adat kell."""
-    try:
-        return {p.symbol: p for p in trading_client.get_all_positions()}
-    except Exception:
-        return {}
+    return ordr.poziciok_lekerese(trading_client)      # hibánál üres + .hiba = True
 
 def submit_bracket_order(symbol, decision, qty, stop_price, tp_price, limit_price=None):
     """
@@ -863,11 +855,11 @@ st.sidebar.subheader("🚨 Vészhelyzet")
 # maradt, a DAY stop lejárt, és semmi nem figyelmeztetett. Ez a doboz ÁLLANDÓAN
 # mutatja: van-e nyitott pozíció, és mikor jön a napvégi zárás — hogy a leállítás
 # előtt lásd, mit hagynál őrizetlenül.
-try:
-    _lo_pozik = get_nyitott_poziciok()
-except Exception:
-    _lo_pozik = {}
-if _lo_pozik:
+_lo_pozik = get_nyitott_poziciok()
+if _lo_pozik.hiba:
+    st.sidebar.warning("⚠️ **A pozíciók most nem kérdezhetők le** (hálózat vagy bróker) — "
+                       "NE állítsd le az appot, amíg nem látszik, van-e nyitott pozíció.")
+elif _lo_pozik:
     _lo_lista = ", ".join(f"{s} ({float(p.qty):+g})" for s, p in _lo_pozik.items())
     st.sidebar.error(
         f"⛔ **NE állítsd le az appot!** {len(_lo_pozik)} nyitott pozíció: {_lo_lista}.\n\n"
@@ -1335,9 +1327,16 @@ else:
 try:
     portfolio_val, buying_power, last_equity = get_account_status()
     napi_pnl = portfolio_val - last_equity if last_equity > 0 else 0.0
+    szamla_ok = portfolio_val > 0
     st.sidebar.metric("Portfólió Értéke", f"${portfolio_val:,.2f}", f"{napi_pnl:+,.2f} $ ma")
-except Exception:
+except Exception as _e:
+    # FONTOS: a 0 itt "NEM TUDOM", nem "nulla dollár". A profit-védő enélkül azt látná,
+    # hogy a napi nyereség hirtelen 0-ra esett, és minden pozíciót zárna.
     portfolio_val, buying_power, last_equity, napi_pnl = 0.0, 0.0, 0.0, 0.0
+    szamla_ok = False
+    st.sidebar.warning("⚠️ A számla most nem kérdezhető le — nincs új belépés, és a "
+                       "profit-védő szünetel. A bróker-oldali stopok élnek.")
+    log_error("SZAMLA", f"számla-lekérdezés sikertelen: {_e}")
 
 # --- PIAC ÁLLAPOTA (valós óra, nem a gyertya időbélyege) ---
 piac = get_piac_allapot()
@@ -1469,7 +1468,7 @@ if napi_cel > 0 and napi_pnl >= napi_cel:
     napi_stop, napi_stop_ok = True, f"Napi profitcél elérve (+${napi_pnl:,.2f}) — ma nincs több belépés. 🎯"
 elif napi_max_veszteseg > 0 and napi_pnl <= -napi_max_veszteseg:
     napi_stop, napi_stop_ok = True, f"Napi veszteséglimit elérve (-${-napi_pnl:,.2f}) — ma nincs több belépés. 🛑"
-elif profit_vedelem_be:
+elif profit_vedelem_be and szamla_ok:
     _kiszall, _kuszob = profit_vedelem_stop(napi_pnl, napi_csucs_pnl,
                                             profit_aktivalas, profit_megtart_pct)
     if _kiszall and not st.session_state.get("profit_vedelem_kilepett"):
@@ -1508,11 +1507,16 @@ if True:
     # SZÍVDOBBANÁS: a watchdog innen tudja, hogy a bot él és elérte a brókert.
     # Minden gyors cikluson lefut, tehát friss marad, amíg a bot dolgozik.
     heartbeat.ir(portfolio_ertek=portfolio_val, nyitott_poziciok=len(aktualis_poziciok),
-                 broker_ok=True, piac_nyitva=bool(piac.get("nyitva")))
-    pstate.tisztitas(set(aktualis_poziciok.keys()))  # lezárt pozíciók állapotának takarítása
+                 broker_ok=szamla_ok and not aktualis_poziciok.hiba,
+                 piac_nyitva=bool(piac.get("nyitva")))
+    if aktualis_poziciok.hiba:
+        # Ismeretlen állapotnál NEM takarítunk: a valódi pozíciók ATR-je és stopja veszne el.
+        st.warning("⚠️ A nyitott pozíciók most nem kérdezhetők le — a bot vár a következő körig.")
+    else:
+        pstate.tisztitas(set(aktualis_poziciok.keys()))  # lezárt pozíciók állapotának takarítása
     # REST-REKONCILIÁCIÓ: a stream által (pl. zombi-kapcsolat miatt) kihagyott
     # kilépések pótlása a naplóban + értesítés + kényszerített újracsatlakozás. Throttle-olt.
-    if stream_be:
+    if stream_be and not aktualis_poziciok.hiba:
         try:
             _rekon_potolt = rekon.ellenoriz(trading_client, aktualis_poziciok, paper=True)
             if _rekon_potolt:
@@ -1623,9 +1627,10 @@ if True:
                     except Exception:
                         _napok = 0
                 try:
-                    _earn = blackout_aktiv(pd.Timestamp.now(tz="UTC"), get_earnings(sym), 48)[0]
+                    # fail-closed: ha a gyorsjelentés-adat nem elérhető, nem tartjuk bent
+                    _earn = earnings_blackout_dontes(sym, pd.Timestamp.now(tz="UTC"), 48)[0]
                 except Exception:
-                    _earn = False
+                    _earn = True
                 _tart, _indok = tarthato_overnight(_nyr, _earn, _napok,
                                                    min_nyereseg_r=overnight_min_r,
                                                    max_napok=overnight_max_napok)
@@ -1888,8 +1893,7 @@ if _sor:
                     _metr = jlt.metrikak(
                         symbol, _jel.ar, volumen=latest.get('volume'), atr=atr,
                         tradable=(_info is None or _info.get("tradable", True)),
-                        shortable=(False if is_cr else
-                                   bool(_info and _info.get("shortable"))))
+                        shortable=(False if is_cr else binfo.shortolhato(_info)))
                     _kuszob = (jlt.kripto_kuszobok() if is_cr else jlt.Kuszobok(
                         min_bar_forgalom=jsz_min_forgalom * 1e6,
                         max_atr_pct=jsz_max_atr_pct, min_atr_pct=jsz_min_atr_pct,
@@ -2016,6 +2020,7 @@ if _sor:
                     session_engedely = True
                     blackout, blackout_indok = (False, "")
                     piac_nyitva = True
+                    zaras_tilt, zaras_indok = (False, "")
                 else:
                     # A session-szűrő a VALÓS időt nézi, nem a (késleltetett) gyertya időbélyegét
                     session_engedely = (not session_szuro) or session_ok(pd.Timestamp.now(tz="UTC"))
@@ -2031,18 +2036,24 @@ if _sor:
                             symbol, latest['timestamp'], blackout_orak)
                     # A piac VALÓS nyitottsága (ünnepnap, hétvége, fél napos zárás is)
                     piac_nyitva = piac["nyitva"] if piac["elerheto"] else False
+                    # Rövidített napon a fix belépési ablak a zárás után is nyitva volna
+                    zaras_tilt, zaras_indok = zaras_miatt_tiltott(
+                        piac_nyitva, piac["kovetkezo_zaras"], zaras_elott_perc)
 
                 # A pozíció-LIMIT-et NEM itt érvényesítjük: a ciklus végén a
                 # legjobb pontszámú jelöltek kapják a szabad helyeket (nem a
                 # lista sorrendje dönt). Itt csak a termék-specifikus kapuk vannak.
                 guard_ok = (not napi_stop and session_engedely and not blackout
-                            and piac_nyitva and not mar_van_pozicio
+                            and piac_nyitva and not zaras_tilt
+                            and not nyitott.hiba and not mar_van_pozicio
                             and not pdt_blokk
                             and rezsim["kockazat_szorzo"] > 0)
 
                 # Az indoklás a legfontosabb korlátozást mutatja
                 if not piac_nyitva:
                     guard_megj = "piac zárva"
+                elif nyitott.hiba:
+                    guard_megj = "a nyitott pozíciók nem kérdezhetők le"
                 elif buying_power <= 0:
                     guard_megj = "nincs szabad vásárlóerő"
                 elif mar_van_pozicio:
@@ -2051,6 +2062,8 @@ if _sor:
                     guard_megj = "napi limit elérve"
                 elif not session_engedely:
                     guard_megj = "session-ablakon kívül"
+                elif zaras_tilt:
+                    guard_megj = zaras_indok
                 elif blackout:
                     guard_megj = blackout_indok
                 elif rezsim["kockazat_szorzo"] == 0:
@@ -2185,16 +2198,29 @@ if _sor:
             else:
                 jeloltek.sort(key=lambda e: (e["v_qty"] * e["ar"], e["a_pont"]), reverse=True)
             nyitott_most = get_nyitott_poziciok()
+            _lekerdezes_hiba = nyitott_most.hiba
             # A FÜGGŐ (még nem teljesült) bot-belépő is FOGLALT hely: különben a limit
             # túlléphető, és ugyanarra a termékre második belépő is kimehetne.
             try:
                 _fuggo_belepo = ex.fuggo_belepo_symbolok(trading_client) - set(nyitott_most)
             except Exception as _e:
                 _fuggo_belepo = set()
+                _lekerdezes_hiba = True
                 log_error("BELEPO-FUGGO", _e)
             for _s in _fuggo_belepo:
                 nyitott_most[_s] = None
             szabad_hely = max(0, max_egyideju_pozicio - len(nyitott_most))
+            # A jelölt-státusz percekkel korábbi lehet (sok termék, LLM): a beküldés
+            # előtt a FRISS bróker-órával újra ellenőrizzük, hogy szabad-e még belépni.
+            try:
+                _ora = trading_client.get_clock()
+                _ido_tilt, _ido_indok = zaras_miatt_tiltott(
+                    bool(_ora.is_open), _ora.next_close, zaras_elott_perc)
+            except Exception as _e:
+                _ido_tilt, _ido_indok = True, "a tőzsde órája nem elérhető"
+                log_error("KIOSZTAS-ORA", _e)
+            if not _ido_tilt and session_szuro and not session_ok(pd.Timestamp.now(tz="UTC")):
+                _ido_tilt, _ido_indok = True, "a belépési ablak közben lezárult"
             # A hozam-korrelációhoz: az e ciklusban elemzett termékek gyertyái
             # (a nyitott pozíciók termékeit is elemezzük, így azok is benne vannak).
             _hozam_adat = {r["symbol"]: r["df_teljes"] for r in eredmenyek
@@ -2231,6 +2257,15 @@ if _sor:
 
             for rang, e in enumerate(jeloltek, 1):
                 sym = e["symbol"]
+                # FAIL-CLOSED: ha nem tudjuk, mi van nyitva, a limit és a duplikáció-őr vak
+                _tilt = ("a nyitott pozíciók vagy megbízások nem kérdezhetők le"
+                         if _lekerdezes_hiba else
+                         _ido_indok if _ido_tilt and not cr.is_crypto(sym) else "")
+                if _tilt:
+                    e["vh_uzenet"] = f"🚫 Kihagyva — {_tilt}"
+                    st.warning(f"🚫 **{sym}** kihagyva: {_tilt}")
+                    _kiosztas_naplo(e, _tilt)
+                    continue
                 if sym in nyitott_most:
                     if sym in _fuggo_belepo:
                         e["vh_uzenet"] = "🚫 Már van függő belépő megbízás erre a termékre"

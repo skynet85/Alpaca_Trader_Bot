@@ -26,26 +26,21 @@ mcp_venv/
 *.db-journal
 
 # --- Generált eredmények (backtest, elemzés) ---
+eredmenyek/
+strategia_elemzes/
 *.csv
 *.xlsx
 *.pkl
-backtest_*_eredmeny*
-strategia_elemzes/
 
-# --- Heti riportok, LinkedIn-anyagok, képek (személyes tartalom) ---
+# --- Heti riportok, LinkedIn-anyagok (személyes tartalom) ---
+riportok/
 linkedin_*
 heti_merleg_*.png
 tabla_*.png
-keplet_tabla_*.png
-ab_teszt_*.png
-bot_vs_index_*.png
-trading_grafikon.png
-backtest_szabaly_grafikon.png
 
 # --- Nem a bothoz tartozó / helyi anyagok ---
 3D_spartai_harcos/
 oktato/
-Kereskedo_Bot_Oktatoanyag.html
 
 # --- Kísérleti v2 (nem része a nyilvános tárolónak) ---
 kereskedo_v2/

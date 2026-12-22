@@ -13,6 +13,14 @@ import pytest
 GYOKER = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if GYOKER not in sys.path:
     sys.path.insert(0, GYOKER)
+# A kutatási modulok (backtest-változatok, szimulátor, compare...) külön mappában vannak
+KUTATAS = os.path.join(GYOKER, "kutatas")
+if KUTATAS not in sys.path:
+    sys.path.insert(1, KUTATAS)
+# A tesztek közös segédfüggvényei egymásból is importálhatók
+TESZTEK = os.path.dirname(os.path.abspath(__file__))
+if TESZTEK not in sys.path:
+    sys.path.append(TESZTEK)
 
 
 def _stubok():

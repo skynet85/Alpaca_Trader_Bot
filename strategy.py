@@ -472,6 +472,34 @@ def session_ok(ts, kezdes=BELEPES_KEZDES, zaras=UTOLSO_BELEPES, crypto=False):
     return kezdes <= ny.time() <= zaras
 
 
+# Legalább ennyi idő legyen a belépés és a napvégi zárás kezdete között (egy 15 perces
+# gyertya) — különben a pozíciót nyitás után azonnal zárnánk.
+BELEPES_ZARAS_PUFFER_PERC = 15
+
+
+def zaras_miatt_tiltott(nyitva, kovetkezo_zaras, eod_perc, most=None,
+                        puffer_perc=BELEPES_ZARAS_PUFFER_PERC):
+    """Túl közel van-e a tőzsdezárás egy ÚJ belépéshez? Visszaad: (tiltva, indok).
+
+    MIÉRT (2026-11-27, INTC): rövidített napon a tőzsde 13:00 ET-kor zárt, a fix
+    belépési ablak viszont ezt nem tudja — a bot 13:01-kor megbízást küldött, és a
+    napvégi zárás (12:35) után is nyithatott volna. A VALÓS zárási időt nézzük.
+    Zárt piac vagy ismeretlen zárási idő -> tiltás (fail-closed).
+    """
+    if not nyitva or kovetkezo_zaras is None:
+        return True, "piac zárva"
+    z = pd.Timestamp(kovetkezo_zaras)
+    m = pd.Timestamp.now(tz="UTC") if most is None else pd.Timestamp(most)
+    z = z.tz_localize("UTC") if z.tzinfo is None else z
+    m = m.tz_localize("UTC") if m.tzinfo is None else m
+    hatra = (z - m).total_seconds() / 60.0
+    if hatra <= 0:
+        return True, "piac zárva"
+    if hatra <= eod_perc + puffer_perc:
+        return True, f"túl közel a tőzsdezárás ({hatra:.0f} perc)"
+    return False, ""
+
+
 def uj_trailing_stop(oldal, entry_price, entry_atr, extremum, jelenlegi_stop,
                      trail_atr=3.0, breakeven=True, sl_atr=2.0, crypto=False):
     """

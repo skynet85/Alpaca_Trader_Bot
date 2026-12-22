@@ -29,6 +29,7 @@ import pandas as pd
 import pytest
 
 import jeloltek as jlt
+import orders as ordr
 import eles_zar as elz
 
 GYOKER = pathlib.Path(__file__).resolve().parent.parent
@@ -241,7 +242,8 @@ def _beallit(monkeypatch, jelek, nyitott=(), session=True, max_pozicio=3):
     monkeypatch.setattr(r, "log_equity", lambda *a, **k: None)
     monkeypatch.setattr(r, "piac_nyitva", lambda: (True, pd.Timestamp.now(tz="UTC") + pd.Timedelta(hours=3)))
     monkeypatch.setattr(r, "session_ok", lambda ts: session)
-    monkeypatch.setattr(r, "poziciok", lambda: {s: types.SimpleNamespace(symbol=s) for s in nyitott})
+    monkeypatch.setattr(r, "poziciok", lambda: ordr.PozicioTerkep(
+        {s: types.SimpleNamespace(symbol=s) for s in nyitott}))
     monkeypatch.setattr(r, "fetch_data", lambda s, d, tf: df)
     monkeypatch.setattr(r, "add_indicators", lambda d: d)
     monkeypatch.setattr(ex, "fuggo_belepo_symbolok", lambda tc: set())
@@ -262,7 +264,7 @@ def _beallit(monkeypatch, jelek, nyitott=(), session=True, max_pozicio=3):
         nincs_jeloltszuro=False, min_forgalom=20.0, max_atr_pct=4.0, min_atr_pct=jlt.MIN_ATR_PCT,
         min_ar=5.0, earnings_blackout=False, blackout_orak=24, llm=False, max_pozicio=max_pozicio,
         max_korrelacio=1.0, nincs_spread_szuro=True, nincs_limit=True, nincs_drift_szuro=True,
-        live=True)
+        live=True, eod_perc=25)
     return r, args, bekuldve
 
 
@@ -422,7 +424,8 @@ def _fo_ciklus(monkeypatch, tmp_path, argv, ora_lepesek, poziciok_kezdet=("TSM",
         return True
 
     monkeypatch.setattr(r, "piac_nyitva", _ora)
-    monkeypatch.setattr(r, "poziciok", lambda: {s: types.SimpleNamespace(symbol=s) for s in allapot["poz"]})
+    monkeypatch.setattr(r, "poziciok", lambda: ordr.PozicioTerkep(
+        {s: types.SimpleNamespace(symbol=s) for s in allapot["poz"]}))
     monkeypatch.setattr(r, "szamla", lambda: (100000.0, 400000.0, 100000.0))
     monkeypatch.setattr(r, "macro_rezsim", lambda: {"rezsim": "teszt", "kockazat_szorzo": 1.0})
     monkeypatch.setattr(r, "elemzesi_kor", lambda a, rz: None)

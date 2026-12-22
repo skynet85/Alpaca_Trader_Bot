@@ -6,6 +6,8 @@
 #   python run_tests.py            # minden teszt
 #   python run_tests.py strategy   # csak a nevében 'strategy'-t tartalmazó fájlok
 
+import contextlib
+import re
 import os
 import sys
 import traceback
@@ -57,6 +59,17 @@ def _fixture(fn=None, **kw):
     return jelol(fn) if fn else jelol
 
 
+@contextlib.contextmanager
+def _raises(kivetel, match=None):
+    """pytest.raises — a várt kivétel hiánya bukás."""
+    try:
+        yield
+    except kivetel as e:
+        assert match is None or re.search(match, str(e)), f"nem illeszkedik: {e}"
+    else:
+        raise AssertionError(f"nem keletkezett kivétel: {kivetel}")
+
+
 def _keszits_pytest_modult():
     import types
     m = types.ModuleType("pytest")
@@ -65,6 +78,7 @@ def _keszits_pytest_modult():
     m.approx = lambda v, rel=1e-6, abs=1e-12: Approx(v, rel, abs)
     m.skip = lambda uzenet="": (_ for _ in ()).throw(Skip(uzenet))
     m.Skip = Skip
+    m.raises = _raises
     return m
 
 

@@ -6,8 +6,10 @@
 #   - a belépés óta látott szélsőérték (long: csúcs, short: mélypont)
 # Ezek a Streamlit újraindítását is túlélik, ezért fájlban tartjuk őket.
 
+import functools
 import json
 import os
+import threading
 
 ALLAPOT_FAJL = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             "logs", "pozicio_allapot.json")
@@ -78,6 +80,21 @@ def zarodo_szimbolumok():
     return sorted(s for s in list(_zarodo) if zarodik(s))
 
 
+# A főszál és a stream háttérszála EGYSZERRE módosíthatja a fájlt. Zár nélkül az egyik
+# felülírná a másik változását, egy félig kiírt fájl olvasása pedig az ÖSSZES pozíció
+# állapotát elveszítené. Ezért: folyamaton belüli zár + atomikus fájlcsere.
+_allapot_zar = threading.RLock()
+
+
+def _zarral(fn):
+    @functools.wraps(fn)
+    def burok(*a, **k):
+        with _allapot_zar:
+            return fn(*a, **k)
+    return burok
+
+
+@_zarral
 def _betolt_mind():
     if not os.path.exists(ALLAPOT_FAJL):
         return {}
@@ -88,16 +105,20 @@ def _betolt_mind():
         return {}
 
 
+@_zarral
 def _ment_mind(adat):
     os.makedirs(os.path.dirname(ALLAPOT_FAJL), exist_ok=True)
+    tmp = f"{ALLAPOT_FAJL}.tmp"
     try:
-        with open(ALLAPOT_FAJL, "w", encoding="utf-8") as f:
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(adat, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, ALLAPOT_FAJL)
         return True
     except OSError:
         return False
 
 
+@_zarral
 def belepes_mentese(symbol, oldal, entry_price, entry_atr, stop, sl_atr=None,
                     jel_ar=None, horgony=None):
     """Belépéskor rögzíti az állapotot. Az extrémum induláskor a belépési ár.
@@ -132,6 +153,7 @@ def betolt(symbol):
     return _betolt_mind().get(symbol)
 
 
+@_zarral
 def extremum_frissites(symbol, ar):
     """Frissíti a belépés óta látott szélsőértéket. Visszaadja a friss állapotot."""
     adat = _betolt_mind()
@@ -148,6 +170,7 @@ def extremum_frissites(symbol, ar):
     return allapot
 
 
+@_zarral
 def stop_frissites(symbol, uj_stop):
     adat = _betolt_mind()
     if symbol in adat:
@@ -156,6 +179,7 @@ def stop_frissites(symbol, uj_stop):
     return adat.get(symbol)
 
 
+@_zarral
 def torol(symbol):
     """Egyetlen szimbólum állapotának törlése (pozíció zárásakor).
     True, ha volt mit törölni."""
@@ -167,6 +191,7 @@ def torol(symbol):
     return False
 
 
+@_zarral
 def tisztitas(nyitott_symbolok, turelmi_ido_mp=180):
     """
     Lezárt pozíciók állapotának törlése.

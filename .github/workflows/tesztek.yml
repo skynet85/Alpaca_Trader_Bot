@@ -1,0 +1,29 @@
+name: Tesztek
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tesztek-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip
+      - run: pip install -r requirements.txt
+      # A tesztek kulcs és hálózat nélkül futnak: ide SOHA nem kell API-kulcs.
+      - run: python -m compileall -q *.py kutatas tests
+      - run: python -m pytest tests -q

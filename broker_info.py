@@ -55,9 +55,19 @@ def eszkoz_info(trading_client, symbol, ttl=3600):
             "marginable": bool(getattr(a, "marginable", False)),
         }
     except Exception:
-        info = {"elerheto": False, "tradable": True, "shortable": False,
+        # A HIBÁT NEM CACHE-ELJÜK: egyetlen hálózati hiba egy órára "nem shortolhatónak"
+        # jelölte volna a papírt, és némán kiszűrte volna a short jeleit.
+        return {"elerheto": False, "tradable": True, "shortable": False,
                 "easy_to_borrow": False, "fractionable": False, "marginable": False}
     return _cache_set(kulcs, info)
+
+
+def shortolhato(info):
+    """Shortolható-e a jelöltszűrő szerint? Ismeretlen állapotnál engedünk (a bróker
+    úgyis elutasítja a hibás megbízást) — ugyanaz az elv, mint a belepes_engedelyezett-nél."""
+    if not info or not info.get("elerheto", True):
+        return True
+    return bool(info.get("shortable"))
 
 
 def belepes_engedelyezett(trading_client, symbol, dontes):
@@ -114,7 +124,7 @@ def mai_kereskedesi_nap(trading_client, nap=None, ttl=6 * 3600):
                 "fel_napos": zaras.hour < 16,
             })
     except Exception:
-        pass
+        return eredmeny                              # hibát nem cache-elünk
     return _cache_set(kulcs, eredmeny)
 
 

@@ -27,9 +27,9 @@ from config import ALPACA_API_KEY, ALPACA_SECRET_KEY
 from assets import TRADABLE_ASSETS, KORRELACIOS_CSOPORTOK
 from backtest import fetch_data
 from strategy import (add_indicators, session_ok, napi_limitek, uj_trailing_stop,
-                      korrelacios_konfliktus, blackout_aktiv, ervenyes_trailing_stop,
+                      korrelacios_konfliktus, zaras_miatt_tiltott, ervenyes_trailing_stop,
                       tarthato_overnight, tickre_kerekit, NY_TZ, MAX_HOZAM_KORRELACIO)
-from data_sources import macro_rezsim, earnings_datumok, earnings_blackout_dontes
+from data_sources import macro_rezsim, earnings_blackout_dontes
 from trade_logger import log_decision, log_equity, log_error
 import position_state as pstate
 import notifications as notif
@@ -39,6 +39,7 @@ import rekonciliacio as rekon
 import pipeline as pl
 import crypto as cr
 import jeloltek as jlt
+import orders as ordr
 import execution as ex
 import heartbeat
 import eles_zar as elz
@@ -52,10 +53,7 @@ LEZART_STATUSZOK = {"filled", "canceled", "expired", "rejected", "replaced", "do
 # BRÓKER-SEGÉDEK (az app.py-val azonos viselkedés, UI nélkül)
 # ----------------------------------------------------------------------
 def poziciok():
-    try:
-        return {p.symbol: p for p in trading.get_all_positions()}
-    except Exception:
-        return {}
+    return ordr.poziciok_lekerese(trading)      # hibánál üres + .hiba = True
 
 
 def szamla():
@@ -201,7 +199,10 @@ def trailing_karbantartas(nyitott, trail_atr, breakeven, sl_atr):
             if not mozdithato:
                 continue
             m = stop_megbizas(symbol)
-            if m is not None:
+            if m is None:
+                log_error(symbol, "nem található élő stop megbízás a brókernél — a runner "
+                                  "nem tudja húzni a stopot, ellenőrizd a pozíciót")
+            else:
                 trading.replace_order_by_id(m.id, ReplaceOrderRequest(stop_price=uj))
                 pstate.stop_frissites(symbol, uj)
                 print(f"  🔒 {symbol} stop -> {uj}")
@@ -230,10 +231,11 @@ def overnight_dontes(symbol, p, args):
             tartott = 0
     earn = False
     try:
-        earn = blackout_aktiv(pd.Timestamp.now(tz="UTC"), earnings_datumok(symbol),
-                              args.overnight_earnings_ora)[0]
+        # fail-closed: ha a gyorsjelentés-adat nem elérhető, nem tartjuk bent
+        earn = earnings_blackout_dontes(symbol, pd.Timestamp.now(tz="UTC"),
+                                        args.overnight_earnings_ora)[0]
     except Exception:
-        earn = False
+        earn = True
     return tarthato_overnight(nyereseg_r, earn, tartott,
                               min_nyereseg_r=args.overnight_min_r,
                               max_napok=args.overnight_max_napok)
@@ -324,7 +326,7 @@ def elemzesi_kor(args, rezsim):
     log_equity(portfolio, buying_power)
     napi_pnl = portfolio - last_equity if last_equity > 0 else 0.0
 
-    nyitva, _ = piac_nyitva()
+    nyitva, zaras_ts = piac_nyitva()
     if not nyitva:
         print("  ⏰ a piac zárva — nincs elemzés")
         return
@@ -337,15 +339,21 @@ def elemzesi_kor(args, rezsim):
     session = session_ok(pd.Timestamp.now(tz="UTC"))
     if not session:
         print("  ⏰ session-ablakon kívül — csak naplózás, belépés nincs")
+    # Rövidített napon a fix ablak a zárás után is nyitva volna — a valós zárást nézzük
+    zaras_tilt, zaras_indok = zaras_miatt_tiltott(nyitva, zaras_ts, args.eod_perc)
 
     nyitott = poziciok()
+    lekerdezes_hiba = nyitott.hiba
     # A FÜGGŐ (még nem teljesült) bot-belépő is FOGLALT: különben a pozíció-limit
     # túlléphető, és ugyanarra a termékre második belépő is kimehetne (app.py-val azonos).
     try:
         fuggo = ex.fuggo_belepo_symbolok(trading) - set(nyitott)
     except Exception as e:
         fuggo = set()
+        lekerdezes_hiba = True
         log_error("BELEPO-FUGGO", e)
+    if lekerdezes_hiba:
+        print("  ⚠️ a pozíciók / megbízások nem kérdezhetők le — ebben a körben nincs belépés")
     if fuggo:
         print(f"  ⏳ függő belépő: {', '.join(sorted(fuggo))}")
     jeloltek = []
@@ -356,7 +364,9 @@ def elemzesi_kor(args, rezsim):
             # BELÉPÉSI TILALOM oka (ha van). FONTOS: tiltott terméket is ELEMZÜNK és
             # NAPLÓZUNK — az app is így tesz, és a döntési napló árfolyam-sora nélkül
             # utólag nem mérhető, mi történt a nyitott pozícióval vagy a kihagyott jellel.
-            if symbol in nyitott:
+            if lekerdezes_hiba:
+                guard = "a nyitott pozíciók vagy megbízások nem kérdezhetők le"
+            elif symbol in nyitott:
                 guard = f"már van nyitott {symbol} pozíció"
             elif symbol in fuggo:
                 guard = "függő belépő megbízás már van"
@@ -364,6 +374,8 @@ def elemzesi_kor(args, rezsim):
                 guard = "napi limit elérve"
             elif not session:
                 guard = "session-ablakon kívül"
+            elif zaras_tilt:
+                guard = zaras_indok
             else:
                 guard = ""
             df = fetch_data(symbol, 90 if args.timeframe == "hour" else 30, args.timeframe)
@@ -402,7 +414,7 @@ def elemzesi_kor(args, rezsim):
                 metr = jlt.metrikak(
                     symbol, jel.ar, volumen=latest["volume"], atr=jel.atr,
                     tradable=(info is None or info.get("tradable", True)),
-                    shortable=(False if jel.is_crypto else bool(info and info.get("shortable"))))
+                    shortable=(False if jel.is_crypto else binfo.shortolhato(info)))
                 kuszob = (jlt.kripto_kuszobok() if jel.is_crypto else jlt.Kuszobok(
                     min_bar_forgalom=args.min_forgalom * 1e6,
                     max_atr_pct=args.max_atr_pct, min_atr_pct=args.min_atr_pct,
@@ -461,7 +473,9 @@ def elemzesi_kor(args, rezsim):
             if kesz:
                 jeloltek.append(dict(symbol=symbol, dontes=d.dontes, pont=jel.pont,
                                      maxp=jel.max_pont, ar=jel.ar, atr=jel.atr,
-                                     stop=d.stop, tp=d.tp, qty=d.qty, df=df))
+                                     stop=d.stop, tp=d.tp, qty=d.qty, df=df,
+                                     forgalom=(float(jel.ar) * float(latest["volume"])
+                                               if pd.notna(latest["volume"]) else None)))
         except Exception as e:
             log_error(symbol, f"runner elemzés hiba: {e}\n{traceback.format_exc()[:400]}")
 
@@ -522,7 +536,8 @@ def elemzesi_kor(args, rezsim):
             if not args.nincs_spread_szuro:
                 _sok, _sindok = ex.spread_ok(_quote, j["atr"],
                                              max_spread_atr_pct=args.max_spread_atr,
-                                             referencia_ar=j["ar"])
+                                             referencia_ar=j["ar"],
+                                             bar_forgalom=j.get("forgalom"))
                 if not _sok:
                     print(f"  📏 {j['symbol']} kihagyva — {_sindok}")
                     _kiosztas_naplo(j, _sindok)
@@ -531,7 +546,8 @@ def elemzesi_kor(args, rezsim):
             if not args.nincs_drift_szuro:
                 _dok, _dindok = ex.drift_ok(_quote, j["ar"], j["atr"],
                                             max_drift_atr_pct=args.max_drift_atr,
-                                            referencia_ar=j["ar"])
+                                            referencia_ar=j["ar"],
+                                            bar_forgalom=j.get("forgalom"))
                 if not _dok:
                     print(f"  ⏳ {j['symbol']} kihagyva — {_dindok}")
                     _kiosztas_naplo(j, _dindok)
@@ -539,7 +555,8 @@ def elemzesi_kor(args, rezsim):
             if not args.nincs_limit:
                 _limit, _ = ex.belepesi_limit_ar(_quote, j["dontes"], ex.MOD_MID,
                                                  symbol=j["symbol"], atr=j["atr"],
-                                                 referencia_ar=j["ar"])
+                                                 referencia_ar=j["ar"],
+                                                 bar_forgalom=j.get("forgalom"))
 
         if not args.live:
             print(f"  💤 [DRY-RUN] {j['symbol']} {j['dontes']} {j['qty']} db @ ${j['ar']:.2f} "
@@ -766,16 +783,17 @@ def main():
 
             if eles:
                 elz.frissit("runner")
-                pstate.tisztitas(set(nyitott.keys()))
+                if not nyitott.hiba:          # ismeretlen állapotnál nem takarítunk
+                    pstate.tisztitas(set(nyitott.keys()))
                 # SZÍVDOBBANÁS minden gyors körben (korábban csak elemzési körönként,
                 # ~5 percenként — az a felügyelő 300 mp-es határán táncolt).
                 heartbeat.ir(portfolio_ertek=portfolio_utolso, nyitott_poziciok=len(nyitott),
-                             broker_ok=ora_elerheto,
+                             broker_ok=ora_elerheto and not nyitott.hiba,
                              piac_nyitva=(nyitva if ora_elerheto else None))
 
             # REST-REKONCILIÁCIÓ: a stream által (pl. zombi-kapcsolat miatt) kihagyott
             # kilépések pótlása + kényszerített újracsatlakozás. Throttle-olt (~45 mp).
-            if not args.no_stream:
+            if not args.no_stream and not nyitott.hiba:
                 try:
                     rekon.ellenoriz(trading, nyitott, paper=True)
                 except Exception as e:

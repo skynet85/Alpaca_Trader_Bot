@@ -130,4 +130,4 @@ def test_indit_idempotens(monkeypatch):
 def test_allapot_masolatot_ad():
     a = ts.allapot()
     a["fut"] = "hamis"
-    assert ts.allapot()["fut"] is not "hamis"
+    assert ts.allapot()["fut"] in (True, False)

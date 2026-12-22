@@ -20,7 +20,8 @@ Ezek a hibák nem logikaiak, hanem NÉVKEZELÉSIEK: a Python vidáman lefordítj
 import ast
 import pathlib
 
-MODULOK = sorted(p for p in pathlib.Path(__file__).resolve().parent.parent.glob("*.py"))
+_GYOKER = pathlib.Path(__file__).resolve().parent.parent
+MODULOK = sorted([*_GYOKER.glob("*.py"), *(_GYOKER / "kutatas").glob("*.py")])
 
 
 def kotott_nevek(target):
@@ -460,9 +461,8 @@ def test_nincs_fajlnev_ami_csomagot_arnyekol():
     Ezek a fájlok a sys.path-on lévő gyökérben vannak, tehát bármelyik külső
     könyvtár (streamlit, alpaca, pandas…) `import X`-e a HELYI fájlt találná meg.
     """
-    gyoker = pathlib.Path(__file__).resolve().parent.parent
     utkozok = []
-    for f in gyoker.glob("*.py"):
+    for f in MODULOK:
         if f.stem in VESZELYES_CSOMAGNEVEK:
             utkozok.append(f"{f.name} — a '{f.stem}' egy telepített csomag neve is")
     assert not utkozok, ("fájlnév árnyékol telepített csomagot:\n  " +

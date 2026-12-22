@@ -21,6 +21,28 @@ LEZART_STATUSZOK = {"filled", "canceled", "expired", "rejected",
                     "replaced", "done_for_day"}
 
 
+class PozicioTerkep(dict):
+    """{symbol: pozíció} + `hiba` jelző.
+
+    MIÉRT (2026-12-22, kódellenőrzés): hálózati hibánál a lekérdezés korábban sima
+    ÜRES dictet adott, ami megkülönböztethetetlen a "nincs nyitott pozíció" esettől.
+    Következmény: a pozíció-limit és a duplikáció-őr kinyílt, a takarítás törölte a
+    valódi pozíciók állapotát (belépési ATR, szélsőérték), a felület pedig azt írta,
+    hogy az app biztonságosan leállítható. Az "üres" és a "nem tudom" két külön dolog.
+    """
+    hiba = False
+
+
+def poziciok_lekerese(trading_client):
+    """A nyitott pozíciók. Hiba esetén ÜRES térkép, `hiba=True` jelöléssel."""
+    try:
+        return PozicioTerkep({p.symbol: p for p in trading_client.get_all_positions()})
+    except Exception:
+        t = PozicioTerkep()
+        t.hiba = True
+        return t
+
+
 def _mezo(o, *nevek, alap=None):
     for n in nevek:
         ertek = getattr(o, n, None)

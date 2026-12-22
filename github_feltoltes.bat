@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul
 REM ============================================================
-REM  Egyszeri feltöltés a NYILVÁNOS GitHub-tárolóba (Windows).
+REM  Feltöltés a NYILVÁNOS GitHub-tárolóba (Windows).
 REM  Használat: dupla kattintás erre a fájlra.
 REM  1. az új .gitignore szerint frissíti a követett fájlokat
 REM     (a kimaradó fájlok a gépeden MEGMARADNAK)
@@ -61,8 +61,16 @@ if /I not "%VALASZ%"=="i" (
   exit /b 0
 )
 
-git commit -m "Nyilvanos kiadas elokeszitese: README, LICENSE, .env.example, .gitignore; 14:00 ET belepesi ablak; blackout-orokles tokeatteteles ETF-ekre"
+set UZENET=Frissites %date%
+set /p UZENET="Rovid leiras (Enter = Frissites datummal): "
+git diff --cached --quiet
+if not errorlevel 1 (
+  echo   Nincs uj valtozas, csak push.
+  goto push
+)
+git commit -m "%UZENET%"
 if errorlevel 1 goto hiba
+:push
 git push
 if errorlevel 1 goto hiba
 echo.

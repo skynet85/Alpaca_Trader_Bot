@@ -204,9 +204,13 @@ def backtest(df, capital=100_000.0, risk_pct=1.0, sl_atr=2.0, tp_atr=4.0,
 def timeframe_bars_per_year(df):
     if len(df) < 3:
         return 252
-    dt = (df["timestamp"].iloc[-1] - df["timestamp"].iloc[0]).total_seconds() / max(len(df) - 1, 1)
+    # MEDIÁN gyertyatávolság: az átlagot az éjszakák és hétvégék felhúzzák, így az órás
+    # adat is "napinak" látszott, és az évesített Sharpe ~2,5-szer kisebb lett a valósnál.
+    dt = df["timestamp"].diff().dt.total_seconds().median()
     if dt <= 60 * 5:
         return BARS_PER_YEAR["minute"]
+    if dt <= 60 * 20:
+        return BARS_PER_YEAR["15min"]
     if dt <= 60 * 90:
         return BARS_PER_YEAR["hour"]
     return BARS_PER_YEAR["day"]
