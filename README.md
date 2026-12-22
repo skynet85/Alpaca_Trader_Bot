@@ -84,7 +84,6 @@ trade_stream.py    Valós idejű kitöltés-értesítés (WebSocket) + REST-egye
 trade_logger.py    Naplózás CSV-be (logs/ — nincs verziókezelve)
 backtest*.py       Visszamérések · walkforward.py: validáció
 tests/             830+ teszt (hálózat és API-kulcs nélkül futnak)
-kereskedo_v2/      Kísérleti FastAPI + frontend változat (külön projekt)
 ```
 
 ## Fontos tudnivalók

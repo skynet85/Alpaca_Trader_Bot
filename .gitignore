@@ -47,9 +47,9 @@ backtest_szabaly_grafikon.png
 oktato/
 Kereskedo_Bot_Oktatoanyag.html
 
-# --- Node / frontend (kereskedo_v2) ---
+# --- Kísérleti v2 (nem része a nyilvános tárolónak) ---
+kereskedo_v2/
 node_modules/
-kereskedo_v2/frontend/dist/
 
 # --- LibreOffice / Excel átmeneti lock-fájlok ---
 .~lock.*#
