@@ -117,7 +117,11 @@ def stop_parameterek(symbol, qty, stop_ar, crypto=False):
 
     Visszaad: dict(symbol, qty, oldal, stop_price, time_in_force)
       oldal: 'sell' long pozícióra, 'buy' shortra
-      time_in_force: kriptón GTC (nincs DAY), részvényen DAY
+      time_in_force: MINDIG GTC (2026-08-26 óta).
+        Korábban részvényre DAY volt — de ha az app a napvégi zárás előtt áll le,
+        a DAY stop éjfélkor lejár, és a pozíció védtelenül marad reggelig
+        (a TSLA short pont így maradt stop nélkül éjszakára). A pótolt stop
+        célja a VÉDELEM — annak túl kell élnie az éjszakát is.
     """
     from strategy import tickre_kerekit
     qty = float(qty)
@@ -126,5 +130,5 @@ def stop_parameterek(symbol, qty, stop_ar, crypto=False):
         "qty": abs(qty),
         "oldal": "sell" if qty > 0 else "buy",
         "stop_price": tickre_kerekit(stop_ar, crypto=crypto),
-        "time_in_force": "gtc" if crypto else "day",
+        "time_in_force": "gtc",
     }

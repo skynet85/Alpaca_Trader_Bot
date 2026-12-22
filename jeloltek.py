@@ -38,12 +38,26 @@ MAX_ATR_PCT = 4.0                 # % — a rés 2,37% és 5,41% között
 MIN_AR = 5.0                      # $ — penny stockok tick- és spread-viszonyai
 MAX_AR = 2000.0                   # $ — efelett egy pozíció sem fér a limitbe
 
+# MINIMÁLIS VOLATILITÁS — 2026-11-14, a teljes futási történetből (141 valós kötés).
+# Ahol a 15 PERCES ATR az ár 0,45%-a alatt volt (főleg GOOGL, AAPL, MSFT, részben
+# SPY/QQQ), ott a stop (2×ATR) az ártól kevesebb mint ~0,9%-ra került:
+#     ATR < 0,45% : 45 kötés, átlag −0,28R (1. félév −0,27R, 2. félév −0,29R), stop-arány 38%
+#     ATR ≥ 0,45% : 96 kötés, átlag +0,08R,                                    stop-arány 21%
+# Egyszeri tesztben p = 0,009, de ~20 összevetés egyike volt, a szimuláció pedig
+# gyengébben mutatja (−0,03R vs +0,09R, p = 0,33) — tehát ÍGÉRETES, NEM BIZONYÍTOTT.
+# Ezért: a Kuszobok alapja 0 (KI); az app és a runner adja meg kifejezetten, és a
+# kiszűrt szabály-jel a naplóba kerül ("szabály-jel: ..."), hogy a hatás mérhető legyen.
+# FIGYELEM: a küszöb a 15 perces gyertyákra van kalibrálva. Órás gyertyán az ATR
+# nagyjából a duplája, ott ez a szűrő alig fog — külön kellene kalibrálni.
+MIN_ATR_PCT = 0.45                # % — a 15 perces ATR az ár %-ában
+
 
 @dataclass
 class Kuszobok:
     """A szűrő beállításai. Kriptóra külön értékek kellenek (lásd kripto_kuszobok)."""
     min_bar_forgalom: float = MIN_BAR_FORGALOM
     max_atr_pct: float = MAX_ATR_PCT
+    min_atr_pct: float = 0.0          # 0 = KI; az élő futás MIN_ATR_PCT-t ad meg
     min_ar: float = MIN_AR
     max_ar: float = MAX_AR
     forgalom_kotelezo: bool = True    # hiányzó forgalom-adat elutasít-e
@@ -59,7 +73,8 @@ def kripto_kuszobok():
     Az ATR%-korlát viszont MARAD: egy 20%-os ATR-ű token ugyanúgy
     kereskedhetetlen, mint egy ilyen részvény.
     """
-    return Kuszobok(min_bar_forgalom=0.0, max_atr_pct=MAX_ATR_PCT,
+    # A minimális volatilitás részvény-mérésből származik — kriptóra nem vonatkozik.
+    return Kuszobok(min_bar_forgalom=0.0, max_atr_pct=MAX_ATR_PCT, min_atr_pct=0.0,
                     min_ar=0.0, max_ar=float("inf"), forgalom_kotelezo=False)
 
 
@@ -130,7 +145,28 @@ def megfelel(m: Metrikak, k: Kuszobok = None, irany=None):
         return False, (f"túl volatilis (ATR az ár {m.atr_pct:.1f}%-a > "
                        f"{k.max_atr_pct:.0f}%) — szerkezetileg széles spread")
 
+    if m.atr_pct is not None and k.min_atr_pct and m.atr_pct < k.min_atr_pct:
+        return False, (f"túl csendes (ATR az ár {m.atr_pct:.2f}%-a < "
+                       f"{k.min_atr_pct:.2f}%) — a stop túl közel kerülne az árhoz")
+
     return True, ""
+
+
+def szabaly_jel_megjegyzes(dontes, pont, max_pont):
+    """A jelöltszűrő által eldobott SZABÁLY-JEL nyoma a naplóban.
+
+    A szűrő az LLM-hívás és a kiosztás ELŐTT dob, ezért a napló eddig csak annyit
+    mutatott: KIVÁRÁS, 0 pont. Így utólag nem volt mérhető, mit ért volna a
+    kiszűrt jel. Ez a rövid, géppel olvasható utótag megőrzi az irányt és a pontot:
+        "; szabály-jel: VÉTEL 3/3"
+    KIVÁRÁS-nál üres (nincs mit megőrizni).
+    """
+    if dontes not in ("VÉTEL", "ELADÁS"):
+        return ""
+    try:
+        return f"; szabály-jel: {dontes} {int(pont)}/{int(max_pont)}"
+    except (TypeError, ValueError):
+        return f"; szabály-jel: {dontes}"
 
 
 def szures(jeloltek, k: Kuszobok = None):

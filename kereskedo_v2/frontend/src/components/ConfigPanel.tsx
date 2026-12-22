@@ -24,6 +24,8 @@ const SZAM_MEZOK: { kulcs: keyof Parameterek; cimke: string; lepes: number }[] =
   { kulcs: "napi_max_veszteseg_usd", cimke: "Napi max veszteség ($, 0=ki)", lepes: 50 },
   { kulcs: "napi_cel_usd", cimke: "Napi profitcél ($, 0=ki)", lepes: 50 },
   { kulcs: "eod_perc_zaras_elott", cimke: "Napvégi zárás (perc a zárás előtt)", lepes: 5 },
+  { kulcs: "profit_aktivalas_usd", cimke: "Profit-védő aktiválás ($)", lepes: 25 },
+  { kulcs: "profit_megtart_pct", cimke: "Profit-védő: csúcs megtartása (%)", lepes: 5 },
 ];
 
 const KAPCSOLOK: { kulcs: keyof Parameterek; cimke: string }[] = [

@@ -124,6 +124,14 @@ def spread_metrikak(quote, atr):
 # papírnál merjük felülbírálni a mérést; minden más esetben hiszünk neki.
 LIKVID_FORGALOM_USD = 100_000_000     # gyertyánkénti dollárforgalom küszöbe
 LIKVID_MAX_SPREAD_PCT = 0.5           # efelett likvid papírnál: mérési hiba
+# MÁSODIK MÉRCE UGYANARRA (2026-08-17-i valós eset):
+#   AMD  bid 512,89 / ask 515,00 -> spread $2,11 = az ár 0,41%-a, DE az ATR 57%-a.
+#   A 0,5%-os ÁR-arányos küszöb alatt maradt, ezért "hihetőnek" minősült, és
+#   megblokkolt egy belépést — miközben egy AMD-méretű papírnak a valóságban
+#   centes spreadje van. Egy magas árú papírnál az ár-arányos mérce vak: a $2,11
+#   "kevés" $513-hoz képest, de óriási a napon belüli mozgáshoz (ATR) képest.
+#   Ezért likvid papírnál az ATR-arányos spread is jelezhet mérési hibát.
+LIKVID_MAX_SPREAD_ATR_PCT = 40.0      # likvid papírnál efelett: egyetlen tőzsde vékony könyve
 
 
 def quote_megbizhato(quote, atr=None, referencia_ar=None, bar_forgalom=None):
@@ -161,11 +169,21 @@ def quote_megbizhato(quote, atr=None, referencia_ar=None, bar_forgalom=None):
                            f"(mid {quote['mid']:.4f} vs ár {referencia_ar:.4f})")
 
     # 3. Nagy forgalmú papír nem lehet széles spreadű — ott a mérés a hibás.
-    if (bar_forgalom and bar_forgalom >= LIKVID_FORGALOM_USD
-            and quote.get("spread_pct", 0) > LIKVID_MAX_SPREAD_PCT):
-        return False, (f"irreális spread ({quote['spread_pct']:.2f}%) egy "
-                       f"${bar_forgalom/1e6:.0f}M/gyertya forgalmú papíron — "
-                       f"egyetlen tőzsde vékony könyve, nem a valós piac")
+    #    KÉT MÉRCE, mert egyik sem fogja meg önmagában az összes esetet:
+    #      a) az ÁRHOZ képest  — az olcsó/közepes árú papírokat fogja meg
+    #      b) az ATR-hez képest — a MAGAS ÁRÚ papírokat fogja meg, ahol az
+    #         ár-arányos spread kicsinek látszik (lásd AMD, 2026-08-17)
+    if bar_forgalom and bar_forgalom >= LIKVID_FORGALOM_USD:
+        ar_pct = quote.get("spread_pct", 0) or 0
+        if ar_pct > LIKVID_MAX_SPREAD_PCT:
+            return False, (f"irreális spread ({ar_pct:.2f}%) egy "
+                           f"${bar_forgalom/1e6:.0f}M/gyertya forgalmú papíron — "
+                           f"egyetlen tőzsde vékony könyve, nem a valós piac")
+        atr_arany, _ = spread_metrikak(quote, atr)
+        if atr_arany is not None and atr_arany > LIKVID_MAX_SPREAD_ATR_PCT:
+            return False, (f"irreális spread (az ATR {atr_arany:.0f}%-a) egy "
+                           f"${bar_forgalom/1e6:.0f}M/gyertya forgalmú papíron — "
+                           f"egyetlen tőzsde vékony könyve, nem a valós piac")
     return True, ""
 
 
@@ -198,6 +216,100 @@ def spread_ok(quote, atr, max_spread_atr_pct=10.0, max_spread_pct=0.5,
     if atr_pct is not None and atr_pct > max_spread_atr_pct:
         return False, f"túl széles spread (az ATR {atr_pct:.0f}%-a)"
     return True, ""
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# JEL-ELAVULÁS (drift) KAPU
+# ══════════════════════════════════════════════════════════════════════════
+# A MÉRT PROBLÉMA (2026-09-01-i elemzés, 51 élő belépés):
+#   A döntés a GYERTYAZÁRÓ árból születik, és a gyertya lezárultáig (~15 perc)
+#   minden ciklusban újraértékelődik — a naplóban 9 966 gyertyánál fordult elő
+#   többszöri értékelés, és az `ar` egyszer sem mozdult közben (0/9 966).
+#   Közben az élő ár mozog: két gyertya között MEDIÁN 35%-nyi ATR, a 90.
+#   percentilisen 109%-nyi ATR.
+#
+#   A stop és a pozícióméret viszont a JEL-ÁRHOZ van rögzítve. Ha a fill máshol
+#   történik, a TÉNYLEGES stop-távolság elcsúszik, és vele a valós kockázat is:
+#     51 belépésből 18-nál >25% eltérés, szórás 39%.
+#     NVDA 2026-08-03: jel 202,26 -> fill 205,24, stop maradt 199,97
+#                      -> tervezett 2,29 helyett 5,27 távolság = 2,3x kockázat.
+#     SOXS 2026-08-07: jel 44,83 -> fill 42,92, stop 42,86
+#                      -> 0,058 távolság = a bróker gyakorlatilag azonnal kistoppol.
+#
+# KÉT KÜLÖN HIBA, KÉT KÜLÖN VÉDELEM:
+#   1) A jel ELAVULT (a világ továbbment) -> ez a kapu: ne lépjünk be.
+#   2) A fill máshol történt, mint a jel -> a stop újrahorgonyzása a fill-árhoz
+#      (lásd `ujrahorgonyzott_stop`), ami a kockázatot pontosan visszaállítja.
+#
+# MIÉRT ATR-ARÁNYOS a küszöb: a stop 2xATR-re van. Ha az ár fél ATR-t mozdult,
+# a stop-távolság már ~25%-kal elcsúszott — ez a fájdalomküszöb.
+MAX_JEL_DRIFT_ATR_PCT = 50.0          # % — efelett a jel elavultnak számít
+
+
+def jel_drift(quote, jel_ar, atr):
+    """Mennyit mozdult az élő ár a jel-árhoz képest, az ATR százalékában?
+
+    Visszaad: (drift_pct, elojeles_kulonbseg) vagy (None, None), ha nem mérhető.
+    """
+    if not quote.get("elerheto"):
+        return None, None
+    try:
+        atr = float(atr)
+        jel_ar = float(jel_ar)
+        mid = float(quote["mid"])
+    except (TypeError, ValueError, KeyError):
+        return None, None
+    if not (atr > 0) or pd.isna(atr) or not (jel_ar > 0):
+        return None, None
+    kul = mid - jel_ar
+    return abs(kul) / atr * 100.0, kul
+
+
+def drift_ok(quote, jel_ar, atr, max_drift_atr_pct=MAX_JEL_DRIFT_ATR_PCT,
+             referencia_ar=None, bar_forgalom=None):
+    """Elég friss-e még a jel a belépéshez?
+
+    A `spread_ok`-kal AZONOS ELVET követ: csak HIHETŐ quote vétózhat. Ha nem
+    tudjuk megmérni (nincs quote, vagy megbízhatatlan), akkor nem blokkolunk —
+    egy rossz mérés miatt kihagyni egy jó belépést ugyanúgy hiba.
+
+    Visszaad: (rendben_van, indoklas)
+    """
+    if not quote.get("elerheto"):
+        return True, ""
+    megbizhato, _ = quote_megbizhato(quote, atr, referencia_ar, bar_forgalom)
+    if not megbizhato:
+        return True, ""
+    drift, kul = jel_drift(quote, jel_ar, atr)
+    if drift is None:
+        return True, ""
+    if drift > max_drift_atr_pct:
+        irany = "felfelé" if kul > 0 else "lefelé"
+        return False, (f"elavult jel: az ár {irany} {drift:.0f}%-nyi ATR-t mozdult "
+                       f"a jel óta ({jel_ar:.4f} -> {quote['mid']:.4f})")
+    return True, ""
+
+
+def ujrahorgonyzott_stop(fill_ar, oldal, atr, sl_atr=2.0):
+    """A stop a TÉNYLEGES fill-árhoz igazítva.
+
+    MIÉRT ÁLLÍTJA VISSZA A KOCKÁZATOT PONTOSAN:
+      a darabszám = kockázat / (sl_atr * ATR)  — a jel-árból számolva,
+      az új stop-távolság = sl_atr * ATR       — a fill-ártól mérve.
+      A kettő szorzata = kockázat, függetlenül attól, hol történt a fill.
+    Az ATR ugyanaz marad (a belépés ATR-je), csak a horgony változik.
+
+    Visszaad: az új stop ára (float), vagy None ha nem számolható.
+    """
+    try:
+        fill_ar = float(fill_ar)
+        atr = float(atr)
+    except (TypeError, ValueError):
+        return None
+    if not (fill_ar > 0) or not (atr > 0) or pd.isna(atr):
+        return None
+    tav = sl_atr * atr
+    return (fill_ar - tav) if oldal == "long" else (fill_ar + tav)
 
 
 def limit_ar(quote, dontes, mod=MOD_MID, puffer_pct=0.02, symbol=None):
@@ -287,3 +399,168 @@ def megtakaritas(quote, dontes, mod=MOD_MID, symbol=None):
     if ar is None:
         return 0.0
     return round((quote["ask"] - ar) if dontes == "VÉTEL" else (ar - quote["bid"]), 4)
+
+
+# ======================================================================
+#  NEM TELJESÜLT BELÉPŐ MEGBÍZÁSOK — időkorlát és napvégi takarítás
+# ======================================================================
+# A MEGTALÁLT HIBA (2026-10-21, MSTR): a belépő LIMIT bracket (GTC) nem teljesült
+# azonnal, mert az ár elszaladt. Senki nem törölte: a bot elfelejtette (a pozíció-
+# állapotot 180 mp után takarította), a napvégi zárás csak POZÍCIÓT zár, függő
+# megbízást nem. Másnap a nyitáskor, a bot leállása alatt teljesült — egy olyan
+# pozíció jött létre, amiről a bot nem tudott (nem számolta a 3-as limitbe, nem
+# kezelte volna a napvégi zárásnál). Az eredmény szerencsésen +$187 lett.
+#
+# A GTC-t NEM vehetjük el: a bracket minden lába ugyanazt az érvényességet kapja,
+# és DAY-jel a stop éjjel lejárna (2026-08-26, TSLA). Ezért a függő SZÜLŐ-
+# megbízást kell célzottan törölni:
+#   1. időkorlát: ami BOT_BELEPO_MAX_VAR_MP alatt semmit nem teljesült, törlődik
+#      (a jó limit ár 1-3 mp alatt tölt; 90 mp után a jel már elavult);
+#   2. napvégi takarítás: a zárási ablakban MINDEN függő bot-belépő törlődik;
+#   3. a kiosztás a függő belépőt FOGLALT helynek számolja (limit, duplikáció).
+#
+# CSAK A BOT SAJÁT megbízásaihoz nyúlunk: a beküldéskor client_order_id-t adunk
+# BOT_ORDER_ELOTAG előtaggal. A kézzel (Alpaca felületen) beadott megbízás érintetlen.
+
+BOT_ORDER_ELOTAG = "kbot-"
+BOT_BELEPO_MAX_VAR_MP = 90
+
+# A szülő-megbízás "még él" állapotai (a REST status mezője szerint)
+FUGGO_BELEPO_STATUSZOK = {"new", "accepted", "pending_new", "partially_filled",
+                          "accepted_for_bidding", "pending_replace"}
+
+
+def bot_order_id():
+    """Egyedi client_order_id a bot saját belépőihez (Alpaca: max. 128 karakter)."""
+    import uuid
+    return f"{BOT_ORDER_ELOTAG}{uuid.uuid4().hex[:24]}"
+
+
+def _statusz(o):
+    return str(getattr(o, "status", "")).lower().split(".")[-1]
+
+
+def _utc(ts):
+    if ts is None:
+        return None
+    try:
+        t = pd.Timestamp(ts)
+        return t.tz_localize("UTC") if t.tzinfo is None else t.tz_convert("UTC")
+    except (ValueError, TypeError):
+        return None
+
+
+def fuggo_belepok(megbizasok, most=None, csak_bot=True):
+    """A még élő (nem teljesen teljesült) BRACKET-BELÉPŐK listája.
+
+    megbizasok: a get_orders(status=OPEN, nested=True) eredménye. A belépő a
+    felső szintű megbízás, amelynek LÁBAI vannak (stop + cél) — a sima stop-,
+    trailing- és kézi egyszerű megbízás nem belépő, azt sosem érintjük.
+    csak_bot: csak a bot által beküldött (client_order_id előtagos) megbízások.
+
+    Visszaad: [{"id", "symbol", "statusz", "kor_mp", "teljesult", "mennyiseg", "bot"}]
+    """
+    most = _utc(most) if most is not None else pd.Timestamp.now(tz="UTC")
+    eredmeny = []
+    for o in megbizasok or []:
+        if not (getattr(o, "legs", None) or []):
+            continue
+        statusz = _statusz(o)
+        if statusz not in FUGGO_BELEPO_STATUSZOK:
+            continue
+        cid = str(getattr(o, "client_order_id", "") or "")
+        bot = cid.startswith(BOT_ORDER_ELOTAG)
+        if csak_bot and not bot:
+            continue
+        bekuldve = _utc(getattr(o, "submitted_at", None) or getattr(o, "created_at", None))
+        try:
+            teljesult = float(getattr(o, "filled_qty", 0) or 0)
+        except (TypeError, ValueError):
+            teljesult = 0.0
+        try:
+            mennyiseg = float(getattr(o, "qty", 0) or 0)
+        except (TypeError, ValueError):
+            mennyiseg = 0.0
+        eredmeny.append({
+            "id": str(getattr(o, "id", "") or ""),
+            "symbol": getattr(o, "symbol", "?") or "?",
+            "statusz": statusz,
+            "kor_mp": (most - bekuldve).total_seconds() if bekuldve is not None else None,
+            "teljesult": teljesult,
+            "mennyiseg": mennyiseg,
+            "bot": bot,
+        })
+    return eredmeny
+
+
+def torlendo_belepok(fuggok, max_kor_mp):
+    """Melyik függő belépőt kell törölni?
+
+    max_kor_mp > 0 (IDŐKORLÁT): csak az, ami max_kor_mp-nél régebben ment be és
+        SEMMIT nem teljesült. A részben teljesült belépőt nem bántjuk: a pozíció
+        már létezik, a maradékát a napvégi takarítás vagy a zárás törli.
+    max_kor_mp <= 0 (NAPVÉGI TAKARÍTÁS): minden függő bot-belépő, korától és
+        teljesülésétől függetlenül — éjszakára egy sem maradhat.
+    Ismeretlen kor (nincs időbélyeg) az időkorlátnál nem törlődik — napvégén igen.
+    """
+    if max_kor_mp is None or max_kor_mp <= 0:
+        return list(fuggok or [])
+    return [f for f in (fuggok or [])
+            if f.get("kor_mp") is not None and f["kor_mp"] >= max_kor_mp
+            and (f.get("teljesult") or 0) <= 0]
+
+
+def nyitott_megbizasok(trading_client):
+    """Az élő (nyitott) megbízások a lábakkal együtt."""
+    from alpaca.trading.requests import GetOrdersRequest
+    from alpaca.trading.enums import QueryOrderStatus
+    return trading_client.get_orders(GetOrdersRequest(
+        status=QueryOrderStatus.OPEN, nested=True, limit=500))
+
+
+def fuggo_belepo_symbolok(trading_client):
+    """A függő bot-belépővel foglalt termékek (a kiosztás foglaltnak számolja)."""
+    return {f["symbol"] for f in fuggo_belepok(nyitott_megbizasok(trading_client))}
+
+
+# Throttle: a Streamlit-app minden újrafuttatáskor (adagos elemzésnél másodpercenként)
+# végigfut a gyors cikluson — REST-hívást nem akarunk minden körben. Kulcsonként külön
+# óra, hogy az időkorlát és a napvégi takarítás ne fojtsa el egymást.
+_UTOLSO_TAKARITAS = {}
+
+
+def elavult_belepok_torlese(trading_client, max_kor_mp, ok="időkorlát", forras="app",
+                            most=None, megbizasok=None, min_kozott_mp=0, kulcs=None):
+    """Lekéri a függő bot-belépőket, és törli, amit a torlendo_belepok kijelöl.
+
+    A szülő törlése a bracket lábait (stop, cél) is törli. Ha a törlés közben a
+    megbízás teljesült (verseny), a bróker hibát ad — ezt naplózzuk, de nem baj:
+    ilyenkor pozíció lett, a szokásos pozíciókezelés átveszi.
+    min_kozott_mp: ennyi mp-en belül (kulcsonként) nem fut újra — ilyenkor [] jön vissza.
+    Visszaad: a törölt belépők listája (dict-ek, lásd fuggo_belepok).
+    """
+    import time as _time
+    from trade_logger import log_decision, log_error
+    if min_kozott_mp and min_kozott_mp > 0:
+        k = kulcs or ok
+        mono = _time.monotonic()
+        if mono - _UTOLSO_TAKARITAS.get(k, -1e18) < min_kozott_mp:
+            return []
+        _UTOLSO_TAKARITAS[k] = mono
+    if megbizasok is None:
+        megbizasok = nyitott_megbizasok(trading_client)
+    torolt = []
+    for f in torlendo_belepok(fuggo_belepok(megbizasok, most=most), max_kor_mp):
+        try:
+            trading_client.cancel_order_by_id(f["id"])
+        except Exception as e:
+            log_error(f["symbol"], f"belépő törlése sikertelen ({ok}): {e}")
+            continue
+        kor = f"{f['kor_mp']:.0f} mp" if f.get("kor_mp") is not None else "ismeretlen kor"
+        log_decision("A", f["symbol"], 0, "BELÉPŐ-TÖRLÉS", 0, None, None,
+                     vegrehajtva=True,
+                     megjegyzes=(f"nem teljesült belépő megbízás törölve ({ok}) — "
+                                 f"{kor}, státusz {f['statusz']}, teljesült "
+                                 f"{f['teljesult']:g}/{f['mennyiseg']:g} — {forras}"))
+        torolt.append(f)
+    return torolt

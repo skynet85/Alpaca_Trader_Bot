@@ -434,3 +434,43 @@ def test_az_ellenorzo_tenyleg_fog_hibat():
                      "    _kov = 5\n")
     assert any(nev == "_kov" for _, nev in hasznalat_definicio_elott(blokkos_rossz)), \
         "a blokkon belüli használat-definíció-előtt átcsúszott"
+
+
+# ---------------------------------------------- FÁJLNÉV árnyékol telepített CSOMAGOT
+# VALÓS HIBA (2026-07-25): a felügyelő fájl 'watchdog.py' néven készült. A
+# `watchdog` egy valódi PyPI csomag, amit a Streamlit használ; a mappában lévő
+# watchdog.py árnyékolta, és a Streamlit `from watchdog import events` hívása
+# ImportError-ral elszállt — a teljes app nem indult el.
+#
+# Ez MÁS hibaosztály, mint a fájlon belüli árnyékolás: itt a FÁJLNÉV ütközik egy
+# telepített csomaggal. A projekt gyökér a sys.path-on van, tehát a helyi fájl nyer.
+VESZELYES_CSOMAGNEVEK = {
+    "watchdog", "streamlit", "pandas", "numpy", "requests", "alpaca", "openai",
+    "click", "tornado", "pytz", "dateutil", "urllib3", "certifi", "pyarrow",
+    "attr", "attrs", "packaging", "tzdata", "validators", "toml", "blinker",
+    "cachetools", "git", "protobuf", "rich", "pillow", "PIL", "altair", "pydeck",
+    "queue", "token", "types", "test", "email", "string", "select", "socket",
+    "ssl", "json", "logging", "http", "html", "csv", "abc", "io", "os", "sys",
+}
+
+
+def test_nincs_fajlnev_ami_csomagot_arnyekol():
+    """A projekt egyetlen .py fájlneve sem ütközhet ismert telepített csomaggal.
+
+    Ezek a fájlok a sys.path-on lévő gyökérben vannak, tehát bármelyik külső
+    könyvtár (streamlit, alpaca, pandas…) `import X`-e a HELYI fájlt találná meg.
+    """
+    gyoker = pathlib.Path(__file__).resolve().parent.parent
+    utkozok = []
+    for f in gyoker.glob("*.py"):
+        if f.stem in VESZELYES_CSOMAGNEVEK:
+            utkozok.append(f"{f.name} — a '{f.stem}' egy telepített csomag neve is")
+    assert not utkozok, ("fájlnév árnyékol telepített csomagot:\n  " +
+                         "\n  ".join(utkozok) +
+                         "\n  (nevezd át, pl. bot_<név>.py vagy magyar név)")
+
+
+def test_a_csomagnev_ellenor_fogja_a_watchdogot():
+    """ÖNTESZT: a valós hibamintát (watchdog.py) el kell kapnia."""
+    assert "watchdog" in VESZELYES_CSOMAGNEVEK
+    assert "felugyelo" not in VESZELYES_CSOMAGNEVEK   # a helyes név átmegy

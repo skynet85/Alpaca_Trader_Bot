@@ -8,7 +8,7 @@
 #   - napi veszteség/profit stop (strategy.napi_limitek) — a nap hátralévő
 #     részében nincs új belépés, ha elértük
 #   - korrelációs szűrő: egy csoportból egyszerre max. 1 pozíció
-#   - session-szűrő (részvény: NY 10:00–15:30) + napvégi zárás
+#   - session-szűrő (részvény: NY 10:00–14:00) + napvégi zárás
 #   - a méret a MINDENKORI equity 1%-a, a szabad készpénzre vágva
 # Ez sokkal közelebb áll ahhoz, amit ÉLESBEN látnál, mint 14 különálló futás.
 #
@@ -29,7 +29,8 @@ import pandas as pd
 
 from strategy import (add_indicators, score_entry, atr_bracket, pozicio_meret,
                       uj_trailing_stop, napi_limitek, korrelacios_konfliktus,
-                      session_ok, blackout_aktiv, NY_TZ)
+                      session_ok, blackout_aktiv, profit_vedelem_stop,
+                      tarthato_overnight, NY_TZ)
 from assets import KORRELACIOS_CSOPORTOK
 import jeloltek as jlt
 
@@ -51,11 +52,19 @@ def portfolio_backtest(dfs, capital=100_000.0, risk_pct=1.0, sl_atr=2.0, tp_atr=
                        napi_limit=True, veszteseg_szorzo=3.0, cel_szorzo=4.0,
                        jelolt_szuro=True, min_forgalom_m=20.0, max_atr_pct=4.0, min_ar=5.0,
                        kripto_kihagy=False, kripto_trend_szuro=False,
-                       belepes_kezdes=None, belepes_veg=None):
+                       belepes_kezdes=None, belepes_veg=None,
+                       profit_vedelem=False, profit_aktivalas=150.0, profit_megtart_pct=50.0,
+                       overnight_tartas=False, overnight_min_r=1.0, overnight_max_napok=3,
+                       overnight_max_db=1, scorer=None):
     """
     dfs: {symbol: DataFrame}  — mindegyik add_indicators UTÁN, 'timestamp' oszloppal.
+    scorer: cserélhető belépési pontozó (prev, row, allow_short, min_score) ->
+            (dontes, pont, max, reszletek). Alap: strategy.score_entry. A
+            score_entry_iranyos (kapu+irányos modell) is beköthető rajta keresztül.
     Visszaad: {'equity': DataFrame, 'trades': DataFrame, 'metrics': dict}
     """
+    if scorer is None:
+        scorer = score_entry
     slip = slippage_bps / 10_000.0
 
     # --- ESEMÉNY-IDŐVONAL: (timestamp, symbol, i) minden gyertyára, időrendben ---
@@ -91,6 +100,7 @@ def portfolio_backtest(dfs, capital=100_000.0, risk_pct=1.0, sl_atr=2.0, tp_atr=
     nap = None
     nap_eleji_equity = capital
     nap_leallt = False
+    napi_csucs = 0.0               # a nap eddigi legjobb P/L (a profit-védőhöz)
 
     def equity_ertek():
         return cash + sum(p["qty"] * ar_most.get(s, p["entry"]) for s, p in poz.items())
@@ -103,46 +113,126 @@ def portfolio_backtest(dfs, capital=100_000.0, risk_pct=1.0, sl_atr=2.0, tp_atr=
         ar_most[s] = price
         ny = ts.tz_convert(NY_TZ)
 
-        # --- NAPVÁLTÁS (NY) → napi limit nullázás ---
+        # --- NAPVÁLTÁS (NY) → napi limit + profit-védő nullázás ---
         akt_nap = ny.date()
         if akt_nap != nap:
             nap = akt_nap
             nap_eleji_equity = equity_ertek()
             nap_leallt = False
-        elif napi_limit:
-            lim = napi_limitek(nap_eleji_equity, risk_pct, veszteseg_szorzo, cel_szorzo)
+            napi_csucs = 0.0
+        else:
             napi_pnl = equity_ertek() - nap_eleji_equity
-            if napi_pnl <= -lim["napi_max_veszteseg"] or napi_pnl >= lim["napi_cel"]:
-                nap_leallt = True
+            napi_csucs = max(napi_csucs, napi_pnl)
+            if napi_limit:
+                lim = napi_limitek(nap_eleji_equity, risk_pct, veszteseg_szorzo, cel_szorzo)
+                if napi_pnl <= -lim["napi_max_veszteseg"] or napi_pnl >= lim["napi_cel"]:
+                    nap_leallt = True
+            # NAPI PROFIT-VÉDŐ: a csúcs alá esve zár + leáll aznapra
+            if profit_vedelem and not nap_leallt:
+                ki, _kuszob = profit_vedelem_stop(napi_pnl, napi_csucs,
+                                                  profit_aktivalas, profit_megtart_pct)
+                if ki:
+                    for sym in list(poz.keys()):
+                        pp = poz[sym]
+                        ear = ar_most.get(sym, pp["entry"])
+                        fill = ear * (1 - slip) if pp["qty"] > 0 else ear * (1 + slip)
+                        pnl = (fill - pp["entry"]) * pp["qty"]
+                        cash += pp["qty"] * fill
+                        trades.append({"entry_time": pp["entry_time"], "exit_time": ts,
+                                       "symbol": sym, "reason": "profit-védő",
+                                       "entry": pp["entry"], "exit": fill,
+                                       "qty": pp["qty"], "pnl": pnl,
+                                       "max_r": round(pp.get("max_r", 0.0), 3),
+                                       "eredeti_stop": pp.get("eredeti_stop"),
+                                       "vegso_stop": pp.get("stop"),
+                                       "bars": pp.get("bars", 0)})
+                        del poz[sym]
+                    nap_leallt = True
 
         # --- NYITOTT POZÍCIÓ kezelése ezen a papíron ---
         if s in poz:
             p = poz[s]
             p["bars"] += 1
             kilep_ar = kilep_ok = None
+            o = float(row["open"])
+
+            # MFE (maximum favourable excursion) R-ben: meddig jutott a kötés a
+            # NEKÜNK kedvező irányban? Ebből derül ki, hány kötés érintette az 1R
+            # szintet (a breakeven-ugrás helye) és hány ért a cél közelébe.
+            R1 = p["sl_atr_tav"]
+            if R1 > 0:
+                kedvezo = ((float(row["high"]) - p["entry"]) if p["qty"] > 0
+                           else (p["entry"] - float(row["low"])))
+                p["max_r"] = max(p.get("max_r", 0.0), kedvezo / R1)
             if p["qty"] > 0:      # long
-                if float(row["low"]) <= p["stop"]:
+                if overnight_tartas and o <= p["stop"]:
+                    kilep_ar, kilep_ok = o, "GAP-SL"          # nyitás a stop ALATT (éjszakai gap)
+                elif float(row["low"]) <= p["stop"]:
                     kilep_ar, kilep_ok = p["stop"], "SL/Trail"
+                elif p["tp"] and overnight_tartas and o >= p["tp"]:
+                    kilep_ar, kilep_ok = o, "GAP-TP"
                 elif p["tp"] and float(row["high"]) >= p["tp"]:
                     kilep_ar, kilep_ok = p["tp"], "TP"
             else:                 # short
-                if float(row["high"]) >= p["stop"]:
+                if overnight_tartas and o >= p["stop"]:
+                    kilep_ar, kilep_ok = o, "GAP-SL"
+                elif float(row["high"]) >= p["stop"]:
                     kilep_ar, kilep_ok = p["stop"], "SL/Trail"
+                elif p["tp"] and overnight_tartas and o <= p["tp"]:
+                    kilep_ar, kilep_ok = o, "GAP-TP"
                 elif p["tp"] and float(row["low"]) <= p["tp"]:
                     kilep_ar, kilep_ok = p["tp"], "TP"
 
-            # napvégi zárás (részvény)
-            if kilep_ar is None and eod_zaras and not _is_crypto(s):
-                if utolso_napi.get((s, akt_nap)) == i:
+            # napvégi zárás (részvény) — VAGY overnight tartás, ha a szabály engedi
+            if kilep_ar is None and eod_zaras and not _is_crypto(s) and utolso_napi.get((s, akt_nap)) == i:
+                tartsuk = False
+                if overnight_tartas:
+                    R1 = sl_atr * p["entry_atr"]
+                    nyr = (((price - p["entry"]) if p["qty"] > 0 else (p["entry"] - price)) / R1) if R1 > 0 else 0.0
+                    try:
+                        napok = (akt_nap - p["entry_time"].tz_convert(NY_TZ).date()).days
+                    except Exception:
+                        napok = 0
+                    # earnings-adat nincs a backtestben -> earnings_kozel=False (KONZERVATÍV: a sim NEM
+                    # kerüli az earningset, tehát ha valami, ALÁbecsüli az overnight-előnyt az éles bothoz képest)
+                    tart_ok, _ = tarthato_overnight(nyr, False, napok, min_nyereseg_r=overnight_min_r,
+                                                    max_napok=overnight_max_napok)
+                    mar_tartott = sum(1 for k, pp in poz.items() if pp.get("overnight") and k != s)
+                    tartsuk = tart_ok and (p.get("overnight") or mar_tartott < overnight_max_db)
+                if tartsuk:
+                    p["overnight"] = True          # tartjuk overnight (nem zárunk)
+                else:
                     kilep_ar, kilep_ok = price, "EOD"
 
             if kilep_ar is not None:
+                # ── A "SL/Trail" gyűjtőnév FELBONTÁSA ──
+                # Külső átolvasás hívta fel rá a figyelmet: a régi napló egyetlen
+                # kategóriába tette a tervezett stopot, a breakeven-ugrást és a
+                # chandelier-trailinget. Így nem lehetett eldönteni, hogy a trailing
+                # ad-e egyáltalán értéket, és hogy a breakeven mennyi 2R-esből csinál
+                # nullát. Most a stop HELYE dönti el, melyik kategória.
+                if kilep_ok == "SL/Trail":
+                    eredeti = p.get("eredeti_stop")
+                    tav = abs(p["stop"] - p["entry"])
+                    tick = max(p["entry"] * 1e-4, 0.01)
+                    if eredeti is not None and abs(p["stop"] - eredeti) <= tick:
+                        kilep_ok = "SL"                      # a stop nem mozdult
+                    elif tav <= tick:
+                        kilep_ok = "BE"                      # breakeven-ugrás fogta meg
+                    elif ((p["stop"] > p["entry"]) if p["qty"] > 0
+                          else (p["stop"] < p["entry"])):
+                        kilep_ok = "TRAIL-NYERŐ"             # nyereséget zárt le
+                    else:
+                        kilep_ok = "TRAIL-VESZTES"           # mozdult, de még veszteségben
                 fill = kilep_ar * (1 - slip) if p["qty"] > 0 else kilep_ar * (1 + slip)
                 pnl = (fill - p["entry"]) * p["qty"]
                 cash += p["qty"] * fill
                 trades.append({"entry_time": p["entry_time"], "exit_time": ts, "symbol": s,
                                "reason": kilep_ok, "entry": p["entry"], "exit": fill,
-                               "qty": p["qty"], "pnl": pnl})
+                               "qty": p["qty"], "pnl": pnl,
+                               "max_r": round(p.get("max_r", 0.0), 3),
+                               "eredeti_stop": p.get("eredeti_stop"),
+                               "vegso_stop": p["stop"], "bars": p["bars"]})
                 del poz[s]
             else:
                 # trailing stop
@@ -168,7 +258,7 @@ def portfolio_backtest(dfs, capital=100_000.0, risk_pct=1.0, sl_atr=2.0, tp_atr=
                     s, set(poz.keys()), KORRELACIOS_CSOPORTOK)[0]:
                 enged = False
             if enged:
-                decision, pont, _mx, _r = score_entry(
+                decision, pont, _mx, _r = scorer(
                     prev, row, allow_short=(not _is_crypto(s)), min_score=min_score)
                 # KRIPTÓ TREND-SZŰRŐ: kriptót CSAK emelkedő SMA200 felett veszünk.
                 # A kriptó long-only; ha az ár az emelkedő 200-as átlag alatt van,
@@ -211,7 +301,10 @@ def portfolio_backtest(dfs, capital=100_000.0, risk_pct=1.0, sl_atr=2.0, tp_atr=
                                 fill = price * (1 - slip); cash += qty * fill; q = -qty
                             poz[s] = {"qty": q, "entry": fill, "stop": stop, "tp": tp,
                                       "entry_atr": atr, "extreme": price, "entry_time": ts,
-                                      "oldal": "long" if q > 0 else "short", "bars": 0}
+                                      "oldal": "long" if q > 0 else "short", "bars": 0,
+                                      # a kilépés-osztályozáshoz és az R-számításhoz
+                                      "eredeti_stop": stop, "sl_atr_tav": sl_atr * atr,
+                                      "max_r": 0.0}
 
         equity_gorbe.append({"timestamp": ts, "equity": equity_ertek()})
 

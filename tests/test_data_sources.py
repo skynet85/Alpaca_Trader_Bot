@@ -57,9 +57,13 @@ def _fake_get(vix="31.5", dgs10="3.90", dgs2="4.35"):
 
 # ------------------------------------------------- kulcs nélküli működés
 def test_kulcs_nelkul_semleges_rezsim(ds_kulcs_nelkul):
+    """KULCS NÉLKÜL az őr TUDATOSAN kikapcsolt (konfigurációs döntés, nem adathiba),
+    ezért itt továbbra is semleges 1,0 a helyes — különben a bot kulcs nélkül
+    egyáltalán nem kereskedne. (Adathibára lásd: fail-closed tesztek.)"""
     r = ds_kulcs_nelkul.macro_rezsim()
     assert r["elerheto"] is False
-    assert r["kockazat_szorzo"] == 1.0 and r["rezsim"] == "ISMERETLEN"
+    assert r["kockazat_szorzo"] == 1.0
+    assert "ISMERETLEN" in r["rezsim"]
 
 
 def test_kulcs_nelkul_ures_esemenyek_es_szentiment(ds_kulcs_nelkul):
@@ -121,15 +125,28 @@ def test_cache_nem_hiv_ujra(ds_kulccsal):
     assert hivasok["n"] == elso
 
 
-def test_halozati_hiba_eseten_semleges(ds_kulccsal):
+def test_halozati_hiba_eseten_FAIL_CLOSED(ds_kulccsal):
+    """MEGVÁLTOZOTT VISELKEDÉS (2026-08-22, külső átolvasás nyomán).
+
+    KORÁBBAN: hálózati hiba esetén a kockázati szorzó 1,0 maradt (semleges).
+    Ez visszafelé sült el: az adatkiesés és a piaci stressz együtt jár, tehát a
+    fék pont a legrosszabb pillanatban nyílt ki.
+
+    MOST: VAN kulcs + nincs adat -> FELEZETT kockázat (fail-closed).
+    A rendszer továbbra sem dob kivételt és nem áll le — csak óvatosabb lesz.
+    """
     def hibas(url, params=None, timeout=None):
         raise RuntimeError("hálózat le")
 
     ds_kulccsal._cache.clear()
+    ds_kulccsal._utolso_jo.clear()
     ds_kulccsal.requests.get = hibas
     r = ds_kulccsal.macro_rezsim()
-    assert r["elerheto"] is False and r["kockazat_szorzo"] == 1.0
+    assert r["elerheto"] is False
+    assert r["kockazat_szorzo"] == 0.5, "adathiánynál felezni kell, nem 1,0-n futni"
+    # az earnings-lista továbbra is üres, DE az állapot jelzi, hogy ez HIBA volt
     assert ds_kulccsal.earnings_datumok("AAPL") == []
+    assert ds_kulccsal.earnings_allapottal("AAPL")[1] == "hiba"
 
 
 def test_hibas_statuszkod_eseten_semleges(ds_kulccsal):

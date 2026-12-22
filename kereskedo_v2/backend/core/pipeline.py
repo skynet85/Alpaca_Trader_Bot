@@ -20,7 +20,8 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
-from core.strategy import atr_bracket, pozicio_meret, score_entry, veto_dontes
+from core.strategy import (atr_bracket, pozicio_meret, score_entry,
+                           score_entry_iranyos, score_entry_auto, veto_dontes)
 import core.crypto as cr
 
 
@@ -40,6 +41,12 @@ class Parameterek:
     veto_ellentmondas_blokkol: bool = True
     gyertya_perc: int = 60                # a formálódó gyertya felismeréséhez
     kripto_trend_szuro: bool = True       # kriptót csak emelkedő SMA200 felett
+    # KONFLUENCIA-MÓD (opcionális, alap "6/6"): "kapu_2_3" = iránytalan jelek kemény KAPUK,
+    # csak az irányos jelek szavaznak (elég 2/3); "auto" = rezsim-váltó (erős trendben kapu+2/3,
+    # oldalazásban szigorú 6/6). Kísérleti — NEM alap. Lásd v1 pipeline.py.
+    konfluencia_mod: str = "kapu_2_3"   # éles alap 2026-08-18-tól (lásd v1 pipeline.py)
+    irany_kuszob: int = 2
+    rezsim_adx_kuszob: float = 25.0
 
 
 @dataclass
@@ -117,9 +124,19 @@ def szabaly_jel(df, symbol, p: Parameterek, most=None):
         return Jel(symbol=symbol, ok="indikátor még nem érvényes (bemelegítés)",
                    elo_ar=elo_ar, is_crypto=is_cr)
 
-    # KRIPTÓ: nincs short -> a szabály ELADÁS jelzését el sem engedjük
-    dontes, pont, max_pont, reszletek = score_entry(
-        prev, latest, allow_short=(p.allow_short and not is_cr), min_score=p.min_score)
+    # KONFLUENCIA-MÓD: 6/6 (score_entry), kapu+irányos, vagy rezsim-váltó auto.
+    # KRIPTÓ: nincs short -> a szabály ELADÁS jelzését el sem engedjük.
+    _short = p.allow_short and not is_cr
+    if p.konfluencia_mod == "kapu_2_3":
+        dontes, pont, max_pont, reszletek = score_entry_iranyos(
+            prev, latest, allow_short=_short, min_score=p.irany_kuszob)
+    elif p.konfluencia_mod == "auto":
+        dontes, pont, max_pont, reszletek = score_entry_auto(
+            prev, latest, allow_short=_short, min_score=p.irany_kuszob,
+            rezsim_adx_kuszob=p.rezsim_adx_kuszob, strict_min_score=p.min_score)
+    else:
+        dontes, pont, max_pont, reszletek = score_entry(
+            prev, latest, allow_short=_short, min_score=p.min_score)
 
     # KRIPTÓ TREND-SZŰRŐ: kriptót csak emelkedő SMA200 felett veszünk.
     if p.kripto_trend_szuro and is_cr and dontes == "VÉTEL":

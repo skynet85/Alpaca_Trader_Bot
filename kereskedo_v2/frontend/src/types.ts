@@ -99,6 +99,9 @@ export interface Parameterek {
   llm_szuro: boolean;
   llm_pont_kuszob: number;
   kripto_trend_szuro: boolean;
+  profit_vedelem: boolean;
+  profit_aktivalas_usd: number;
+  profit_megtart_pct: number;
 }
 
 export interface ScreenerJelolt {

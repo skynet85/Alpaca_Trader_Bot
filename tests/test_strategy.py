@@ -148,8 +148,9 @@ def test_trailing_monoton(oldal):
 @pytest.mark.parametrize("ido,vart", [
     ("2026-07-20 14:00", True),    # 10:00 NY (nyári idő)
     ("2026-07-20 13:59", False),   # 9:59 NY — még túl korai
-    ("2026-07-20 19:30", True),    # 15:30 NY — utolsó perc
-    ("2026-07-20 19:31", False),   # 15:31 NY — már késő
+    ("2026-07-20 18:00", True),    # 14:00 NY — utolsó perc
+    ("2026-07-20 18:01", False),   # 14:01 NY — már késő (2026-12-19 óta)
+    ("2026-07-20 19:30", False),   # 15:30 NY — a régi ablakvég, már nincs belépés
     ("2026-07-18 15:00", False),   # szombat
     ("2026-01-20 15:00", True),    # téli idő: 10:00 NY
     ("2026-01-20 14:59", False),

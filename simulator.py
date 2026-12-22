@@ -48,7 +48,7 @@ S.divider()
 S.subheader("⚙️ Stratégia")
 min_score = S.slider(f"Belépési küszöb (max {MAX_SCORE})", 1, MAX_SCORE, 4)
 allow_short = S.checkbox("Short engedélyezése", True)
-session_szuro = S.checkbox("Kereskedési idő-szűrő (NY 10:00–15:30)", True)
+session_szuro = S.checkbox("Kereskedési idő-szűrő (NY 10:00–14:00)", True)
 
 S.subheader("🛡️ Kockázat")
 kezdo_toke = S.number_input("Kezdő tőke ($)", 1000, 10_000_000, 100_000, step=10_000)

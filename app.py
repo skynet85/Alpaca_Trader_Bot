@@ -26,16 +26,21 @@ import crypto as cr
 import execution as ex
 from strategy import (add_indicators, session_ok, blackout_aktiv, uj_trailing_stop,
                       toke_szukseglet, napi_limitek, korrelacios_konfliktus,
-                      MAX_SCORE, NY_TZ)
+                      profit_vedelem_stop, ervenyes_trailing_stop, tarthato_overnight,
+                      tickre_kerekit, MAX_SCORE, NY_TZ, MAX_HOZAM_KORRELACIO)
 import pipeline as pl
-from data_sources import macro_rezsim, earnings_datumok, szentiment_szoveg
+from data_sources import (macro_rezsim, earnings_datumok, earnings_blackout_dontes,
+                          szentiment_szoveg)
 import position_state as pstate
+import heartbeat
 import orders as ordr
 import jeloltek as jlt
+import eles_zar as elz
 from trade_logger import log_decision, log_llm, log_equity, log_error
 import notifications as notif
 import broker_info as binfo
 import trade_stream as tstream
+import rekonciliacio as rekon
 
 # 1. Platform alapbeállítások
 st.set_page_config(page_title="AI Hedge Fund Platform", layout="wide")
@@ -78,6 +83,17 @@ def get_macro_rezsim():
 @st.cache_data(ttl=21600)
 def get_earnings(symbol):
     return earnings_datumok(symbol, napok_elore=30)
+
+
+@st.cache_data(ttl=21600)
+def get_earnings_dontes(symbol, ts, ora_elotte=24):
+    """FAIL-CLOSED earnings-döntés: (tiltva, indok).
+
+    A sima `get_earnings` üres listát ad "nincs esemény" ÉS "nem jött le az adat"
+    esetén is — a kettőt nem lehetett megkülönböztetni, ezért adathiba esetén a
+    blackout NÉMÁN kikapcsolt. Ez a változat tilt, ha nem tudja az igazságot.
+    """
+    return earnings_blackout_dontes(symbol, ts, ora_elotte=ora_elotte)
 
 @st.cache_data(ttl=1800)
 def get_szentiment(symbol):
@@ -135,12 +151,21 @@ def submit_bracket_order(symbol, decision, qty, stop_price, tp_price, limit_pric
 
     limit_price megadásakor LIMIT belépés (spórol a spreaden vagy cappeli a
     legrosszabb fill-árat), egyébként MARKET (mindig tölt, de fizeti a spreadet).
+
+    GTC ÉS NEM DAY (2026-08-26-i eset): a TSLA short nyitva maradt éjszakára, mert
+    az app a napvégi zárás ELŐTT állt le — és a DAY érvényű stop láb a tőzsdezárással
+    LEJÁRT, a pozíció védtelenül állt reggelig. GTC-vel a bróker-oldali stop túléli
+    az éjszakát: a normál napvégi zárás így is cancelli (ott nincs változás), de ha
+    bármi miatt nyitva marad a pozíció, a stop MARAD az utolsó védvonal.
     """
     side = OrderSide.BUY if decision == "VÉTEL" else OrderSide.SELL
-    kozos = dict(symbol=symbol, qty=qty, side=side, time_in_force=TimeInForce.DAY,
+    # client_order_id: a bot SAJÁT belépője — csak ezt törli a függő-belépő takarítás
+    # (execution.elavult_belepok_torlese), a kézzel beadott megbízáshoz nem nyúl.
+    kozos = dict(symbol=symbol, qty=qty, side=side, time_in_force=TimeInForce.GTC,
                  order_class=OrderClass.BRACKET,
                  take_profit=TakeProfitRequest(limit_price=tp_price),
-                 stop_loss=StopLossRequest(stop_price=stop_price))
+                 stop_loss=StopLossRequest(stop_price=stop_price),
+                 client_order_id=ex.bot_order_id())
     if limit_price:
         req = LimitOrderRequest(limit_price=float(limit_price), **kozos)
     else:
@@ -179,32 +204,67 @@ def zar_poziciot(symbol, ok="kézi"):
     ("held_for_orders"), ezért a zárás előtt törölni kell őket — különben az
     Alpaca "insufficient qty available" hibát ad. A törlés aszinkron, ezért
     néhányszor újrapróbálkozunk.
-    """
-    # 1. A mennyiséget lefoglaló nyitott (bracket-gyerek) megbízások törlése
-    torolt = 0
-    try:
-        for o in trading_client.get_orders(
-                GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol])):
-            try:
-                trading_client.cancel_order_by_id(o.id)
-                torolt += 1
-            except Exception:
-                pass  # lehet, hogy közben már teljesült vagy törlődött
-    except Exception:
-        pass  # ha a lekérdezés nem megy, a zárást akkor is megpróbáljuk
 
-    # 2. Zárás — a törlés aszinkron, ezért várunk és újrapróbálunk
-    utolso_hiba = None
-    for probalkozas in range(5):
-        if torolt or probalkozas:
-            time.sleep(0.7)
+    ZÁRT PIACON NEM PRÓBÁLKOZUNK (2026-08-27): a szerdáról ottmaradt TSLA shortot a
+    rendszer hajnali 05:23-tól tíz órán át próbálta piaci megbízással zárni — zárt
+    tőzsdén, ahol az nem teljesülhet. Minden kör törölte az előzőt és újat küldött,
+    ami 60 azonos hibabejegyzést és fölösleges megbízás-forgalmat okozott.
+    Ilyenkor a helyes viselkedés: NE küldjünk piaci megbízást, hanem hagyjuk a
+    (GTC) stopot védeni, és várjuk meg a nyitást. Kriptó kivétel — az 24/7 megy.
+    """
+    if not cr.is_crypto(symbol):
+        _piac = get_piac_allapot()
+        if _piac.get("elerheto") and not _piac.get("nyitva"):
+            raise RuntimeError(
+                "a piac ZÁRVA — piaci megbízással most nem zárható. A bróker-oldali "
+                "(GTC) stop véd; a zárás a nyitás után lehetséges.")
+
+    # ══ ZÁRÁS FOLYAMATBAN — a védelmi őr innentől nem nyúl ehhez a szimbólumhoz ══
+    # A jelölésnek a stop-törlés ELŐTT kell megtörténnie: a 2026-09-04-i esetben a
+    # törlés és a tényleges zárás között 19 másodperc telt el, és ebben a résben az
+    # őr visszatette mind a három stopot. (Lásd position_state.zaras_indul.)
+    pstate.zaras_indul(symbol)
+    sikerult = False          # a `finally` is olvassa — a try ELŐTT kell definiálni
+    try:
+        # 1. A mennyiséget lefoglaló nyitott (bracket-gyerek) megbízások törlése
+        torolt = 0
         try:
-            trading_client.close_position(symbol)
-            break
-        except Exception as e:
-            utolso_hiba = e
-    else:
-        raise RuntimeError(f"a pozíció {torolt} megbízás törlése után sem zárható: {utolso_hiba}")
+            for o in trading_client.get_orders(
+                    GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol])):
+                try:
+                    trading_client.cancel_order_by_id(o.id)
+                    torolt += 1
+                except Exception:
+                    pass  # lehet, hogy közben már teljesült vagy törlődött
+        except Exception:
+            pass  # ha a lekérdezés nem megy, a zárást akkor is megpróbáljuk
+
+        # 2. Zárás — a törlés aszinkron, ezért várunk és újrapróbálunk
+        utolso_hiba = None
+        for probalkozas in range(5):
+            if torolt or probalkozas:
+                time.sleep(0.7)
+            try:
+                trading_client.close_position(symbol)
+                sikerult = True
+                break
+            except Exception as e:
+                utolso_hiba = e
+        else:
+            raise RuntimeError(f"a pozíció {torolt} megbízás törlése után sem zárható: {utolso_hiba}")
+    finally:
+        # SIKERES zárásnál NEM oldjuk fel azonnal!
+        #
+        # MIÉRT (2026-09-28, MSFT): a `close_position` akkor tér vissza, amikor a
+        # bróker BEFOGADTA a megbízást — a tényleges teljesülés 1-3 másodperccel
+        # később zárul le. Ebben a résben a pozíció még létezik a brókernél, de
+        # stopja már nincs (töröltük) -> a védelmi őrök "védtelen pozíciót" látnak,
+        # és hamisan riasztanak. Pontosan ez történt 18:42:33-kor.
+        #
+        # A jelölést ezért hagyjuk MAGÁTÓL lejárni (position_state.ZARAS_JELOLES_MP).
+        # Ez biztonságos: a lejárat a fail-safe, utána a védelem magától visszaáll.
+        if not sikerult:
+            pstate.zaras_vege(symbol)
 
     pstate.torol(symbol)
     log_decision("A", symbol, 0, "ZÁRÁS", 0, None, None, vegrehajtva=True,
@@ -213,23 +273,70 @@ def zar_poziciot(symbol, ok="kézi"):
     return True
 
 
-def napvegi_zaras_esedekes(piac, perc_zaras_elott):
+def _helyi_ora_zarasig(most=None):
+    """TARTALÉK: hány perc a tőzsdezárásig a HELYI óra szerint (16:00 New York)?
+
+    Csak akkor használjuk, ha a bróker naptára nem elérhető. Nem ismeri az
+    ünnepnapokat és a fél napos zárásokat — ez tudatos: a célja nem a pontosság,
+    hanem hogy a napvégi zárás SOHA ne maradjon el NÉMÁN.
+
+    Visszaad: hátralévő perc, vagy None (hétvége / kereskedési időn kívül).
+    """
+    most = pd.Timestamp.now(tz=NY_TZ) if most is None else pd.Timestamp(most).tz_convert(NY_TZ)
+    if most.weekday() >= 5:                       # szombat/vasárnap
+        return None
+    nyitas = most.normalize() + pd.Timedelta(hours=9, minutes=30)
+    zaras = most.normalize() + pd.Timedelta(hours=16)
+    if not (nyitas <= most <= zaras):
+        return None
+    return (zaras - most).total_seconds() / 60.0
+
+
+def napvegi_zaras_esedekes(piac, perc_zaras_elott, most=None):
     """
     Esedékes-e a napvégi zárás? A daytrade bot NEM tarthat pozíciót éjszakára:
     a nyitási gap átugorhatja a stopot, mert az csak nyitás után aktiválódik újra.
 
-    Visszaad: (esedékes_e, hátralévő_perc)
+    A MEGTALÁLT HIBA (2026-09-16): a függvény FAIL-OPEN volt —
+        if not elerheto or not nyitva or kovetkezo_zaras is None:
+            return False, None
+    Ha a bróker órája bármiért nem volt lekérdezhető (hálózati hiba, API-kiesés —
+    aznap 18:38-kor 30 termékre dobott DNS-hibát a gép), a rendszer úgy viselkedett,
+    mintha nem lenne zárási teendő: se zárás, se figyelmeztetés. A `None` hátralévő
+    perc miatt még a "zárás X perc múlva" kiírás sem jelent meg. TELJESEN NÉMA.
+
+    Márpedig a napvégi zárás a nap legfontosabb védelmi lépése. A VIX- és
+    earnings-őröknél ezt már fail-closedra vettük (data_sources), itt kimaradt.
+
+    MOST: ha a naptár nincs meg, a HELYI óra alapján becsülünk, és a hívónak
+    megmondjuk, hogy tartalékból dolgozunk — hogy hangosan jelezhesse.
+    Egy fölösleges zárási kísérlet olcsó (zárt piacon a `zar_poziciot` úgyis
+    elutasítja); egy elmaradt zárás egy éjszakán át tartott, gap-nek kitett
+    pozíciót jelent.
+
+    Visszaad: (esedékes_e, hátralévő_perc, forras)
+      forras: 'naptar'     — a bróker órájából (megbízható)
+              'helyi_ora'  — tartalék becslés, a hívó RIASSZON
+              'nincs'      — a helyi óra szerint sincs kereskedési idő (hétvége stb.)
+              'zarva'      — a naptár szerint a piac zárva (nincs teendő)
     """
-    if not piac.get("elerheto") or not piac.get("nyitva") or piac.get("kovetkezo_zaras") is None:
-        return False, None
-    zaras = pd.Timestamp(piac["kovetkezo_zaras"])
-    most = pd.Timestamp(piac["most"]) if piac.get("most") is not None else pd.Timestamp.now(tz="UTC")
-    if zaras.tzinfo is None:
-        zaras = zaras.tz_localize("UTC")
-    if most.tzinfo is None:
-        most = most.tz_localize("UTC")
-    hatra = (zaras - most).total_seconds() / 60.0
-    return (0 <= hatra <= perc_zaras_elott), hatra
+    if piac.get("elerheto") and piac.get("kovetkezo_zaras") is not None:
+        if not piac.get("nyitva"):
+            return False, None, "zarva"
+        zaras = pd.Timestamp(piac["kovetkezo_zaras"])
+        mo = pd.Timestamp(piac["most"]) if piac.get("most") is not None else pd.Timestamp.now(tz="UTC")
+        if zaras.tzinfo is None:
+            zaras = zaras.tz_localize("UTC")
+        if mo.tzinfo is None:
+            mo = mo.tz_localize("UTC")
+        hatra = (zaras - mo).total_seconds() / 60.0
+        return (0 <= hatra <= perc_zaras_elott), hatra, "naptar"
+
+    # ══ A NAPTÁR NEM ELÉRHETŐ — tartalék a helyi órából ══
+    hatra = _helyi_ora_zarasig(most)
+    if hatra is None:
+        return False, None, "nincs"
+    return (0 <= hatra <= perc_zaras_elott), hatra, "helyi_ora"
 
 
 def ido_alapu_kilepes_esedekes(allapot, max_perc):
@@ -265,6 +372,23 @@ def _osszes_elo_megbizas(symbol):
     return ordr.elo_megbizasok(trading_client, probak)
 
 
+# A stop-pótlás sikertelensége NEM egyenlő azzal, hogy védtelen a pozíció.
+# Ezzel az előtaggal jelöljük azokat az eseteket, amikor a bróker EGYÉRTELMŰEN
+# közölte, hogy nincs mit védeni (a pozíció zárul vagy már lezárult). Ilyenkor a
+# hívónak NEM szabad "VÉDTELEN POZÍCIÓ" riasztást írnia.
+#
+# MIÉRT FONTOS (2026-08-31): a nap végi zárásnál mindhárom pozícióra (AMZN, INTC,
+# SPY) kritikus "VÉDTELEN POZÍCIÓ" hibabejegyzés került a naplóba — miközben maga
+# az üzenet azt mondta, hogy "nincs teendő, nem védtelen pozíció". A hamis riasztás
+# önmagában kockázat: hozzászoksz, és egy VALÓDI riasztást is átnézel felette.
+NEM_VEDTELEN_ELOTAG = "[NEM-VÉDTELEN]"
+
+
+def nem_vedtelen_ok(uzenet):
+    """True, ha a stop-pótlás azért hiúsult meg, mert nincs mit védeni."""
+    return NEM_VEDTELEN_ELOTAG in str(uzenet)
+
+
 def stop_potlas(symbol, poz, stop_ar):
     """
     HIÁNYZÓ STOP PÓTLÁSA — a rendszer legfontosabb szabályának érvényesítése:
@@ -277,11 +401,59 @@ def stop_potlas(symbol, poz, stop_ar):
     A stop a pozícióval ELLENTÉTES oldalra megy (long -> SELL stop).
     Visszaad: (sikerult, uzenet)
     """
+    # ══ FRISS ELLENŐRZÉS: TÉNYLEG NYITVA VAN-E MÉG A POZÍCIÓ? ══
+    # VALÓS HIBA (2026-08-18): a PLTR shortot 21:39:05-kor lezártuk, majd 5 másodperccel
+    # később ez a függvény stopot tett rá — mert a `nyitott` lista még a zárás ELŐTTI
+    # állapotot tükrözte. Egy pozíció nélküli stop megbízás nem véd, hanem NYIT: ha az ár
+    # eléri a szintet, védtelen (stop és cél nélküli) pozíció keletkezik belőle.
+    # Aznap a DAY érvényesség miatt zárásig lejárt, de napközben valós kitettség lett volna.
+    #
+    # ELV: kétség esetén INKÁBB NE küldjünk megbízást. A hiányzó stopot a következő
+    # ciklus úgyis újra észleli és pótolja (önjavító), egy téves megbízás viszont pénzbe kerül.
     try:
-        ok, indok = ordr.stop_ellenorzes(poz.qty, poz.current_price, stop_ar)
+        friss = trading_client.get_open_position(
+            symbol.replace("/", "") if cr.is_crypto(symbol) else symbol)
+        friss_qty = float(getattr(friss, "qty", 0) or 0)
+    except Exception as e:
+        # KÉT KÜLÖNBÖZŐ HELYZET, amit korábban egy üzenetbe mostunk össze:
+        #   a) a bróker EGYÉRTELMŰEN azt mondja, nincs ilyen pozíció (404 /
+        #      "position does not exist") -> nincs mit védeni, ez NEM védtelenség;
+        #   b) hálózati/API hiba -> NEM TUDJUK az állapotot, ez valódi bizonytalanság.
+        # Az összemosás miatt a (a) eset is "VÉDTELEN POZÍCIÓ" riasztást írt a naplóba
+        # (2026-08-31, SPY) — hamis riasztás, ami tompítja a valódi riasztás élét.
+        szoveg = str(e)
+        if "does not exist" in szoveg or "40410000" in szoveg or "404" in szoveg:
+            return False, (f"{NEM_VEDTELEN_ELOTAG} a pozíció már nincs nyitva "
+                           f"(a bróker szerint nem létezik) — nincs teendő")
+        return False, (f"a pozíció állapota NEM ELLENŐRIZHETŐ ({szoveg[:60]}) — "
+                       f"nem küldünk stopot, a következő ciklus újrapróbálja")
+    if friss_qty == 0:
+        return False, f"{NEM_VEDTELEN_ELOTAG} a pozíció időközben lezárult — nincs teendő"
+
+    # ══ ZÁRÁS FOLYAMATBAN? ══
+    # VALÓS ESET (2026-08-20, DRAM): a záró market megbízás már beküldve, a 300 db
+    # mind LE VAN FOGLALVA hozzá. A pozíció formailag még létezik, de egyetlen darab
+    # sem szabad — a bróker jogosan utasította el a stopot:
+    #   "insufficient qty available (requested: 300, available: 0, held_for_orders: 300)"
+    # Kár nem lett belőle, de HAMIS "VÉDTELEN POZÍCIÓ" riasztást írt a naplóba.
+    # A hamis riasztás önmagában kockázat: hozzászoksz, és egy VALÓDI riasztást is
+    # figyelmen kívül hagysz. Ha nincs szabad darab, itt nincs teendő — a pozíció
+    # épp záródik, nem védtelen.
+    szabad = getattr(friss, "qty_available", None)
+    if szabad is not None:
+        try:
+            if float(szabad) == 0:
+                return False, (f"{NEM_VEDTELEN_ELOTAG} zárás van folyamatban "
+                               f"(minden darab lefoglalva) — nincs teendő")
+        except (TypeError, ValueError):
+            pass
+
+    try:
+        ok, indok = ordr.stop_ellenorzes(friss_qty, poz.current_price, stop_ar)
         if not ok:
             return False, indok
-        p = ordr.stop_parameterek(symbol, poz.qty, stop_ar, crypto=cr.is_crypto(symbol))
+        # A FRISS mennyiséggel dolgozunk (részleges zárás után a régi darabszám túl nagy)
+        p = ordr.stop_parameterek(symbol, friss_qty, stop_ar, crypto=cr.is_crypto(symbol))
         trading_client.submit_order(StopOrderRequest(
             symbol=p["symbol"], qty=p["qty"],
             side=OrderSide.SELL if p["oldal"] == "sell" else OrderSide.BUY,
@@ -329,13 +501,33 @@ def natív_trailing_bekapcsolas(symbol, qty, oldal, trail_szazalek):
     for _ in range(4):
         time.sleep(0.6)
         try:
+            # GTC: a natív trailing pont arra való, hogy KIKAPCSOLT app mellett is
+            # védjen — DAY-jel éjfélkor lejárna, és pont éjszakára szűnne meg.
             trading_client.submit_order(TrailingStopOrderRequest(
                 symbol=symbol, qty=abs(int(qty)), side=side,
-                time_in_force=TimeInForce.DAY, trail_percent=round(float(trail_szazalek), 2)))
+                time_in_force=TimeInForce.GTC, trail_percent=round(float(trail_szazalek), 2)))
             return True, f"natív trailing stop aktív ({trail_szazalek:.2f}%)"
         except Exception as e:
             utolso_hiba = e
     return False, f"a natív trailing stop nem küldhető be: {utolso_hiba}"
+
+
+def _friss_atr(symbol, referencia_ar):
+    """Friss ATR egy pozícióhoz, amikor nincs mihez viszonyítani (nincs stop).
+
+    Elsődlegesen a valós órás adatból számol. Ha az bármiért nem elérhető,
+    KONZERVATÍV tartalékot ad (az ár 1%-a) — a cél az, hogy inkább legyen egy
+    értelmes védelmi szint, mint hogy a pozíció stop nélkül maradjon.
+    """
+    try:
+        df = get_market_data(symbol)
+        if df is not None and not getattr(df, "empty", True):
+            a = float(df.iloc[-1]["atr"])
+            if a == a and a > 0:
+                return a
+    except Exception as e:
+        log_error(symbol, f"ATR-becslés sikertelen, tartalék érték: {e}")
+    return max(float(referencia_ar) * 0.01, 0.01)
 
 
 def allapot_helyreallitas(nyitott):
@@ -350,6 +542,16 @@ def allapot_helyreallitas(nyitott):
     """
     potolt = []
     for symbol, p in nyitott.items():
+        # ══ ZÁRÁS FOLYAMATBAN? AKKOR NE NYÚLJUNK HOZZÁ ══
+        # VALÓS ESET (2026-09-28, MSFT): 18:42:30-kor a záró rutin törölte a stopot
+        # és a limitet, 18:42:31-kor kiment a piaci zárás, 18:42:33-ra teljesült —
+        # és PONT ekkor futott ide a helyreállító, "VÉDTELEN POZÍCIÓ észlelve" hibával.
+        # Hamis riasztás: a pozíció nem védtelen volt, hanem épp megszűnt.
+        #
+        # A 2026-09-05-i javítás a `karbantart_stopokat` ágat lefedte, EZT NEM.
+        # Ugyanaz a hiba-család, egy másik ágon — a javítás fél úton megállt.
+        if pstate.zarodik(symbol):
+            continue
         if pstate.betolt(symbol):
             continue
         try:
@@ -357,11 +559,33 @@ def allapot_helyreallitas(nyitott):
             oldal = "long" if float(p.qty) > 0 else "short"
             megbizas = keres_stop_megbizast(symbol)
             stop = float(getattr(megbizas, "stop_price", None) or 0) if megbizas else 0.0
-            if stop <= 0:
-                continue          # stop nélkül nincs mit karbantartani
-            # ATR-becslés: a stop-távolság a belépéstől = sl_atr * ATR
-            becsult_atr = abs(belepes - stop) / max(sl_atr, 0.1)
-            pstate.belepes_mentese(symbol, oldal, belepes, becsult_atr, stop)
+
+            if stop > 0:
+                # ATR-becslés: a stop-távolság a belépéstől = sl_atr * ATR
+                becsult_atr = abs(belepes - stop) / max(sl_atr, 0.1)
+            else:
+                # ══ NINCS STOP A BRÓKERNÉL — ez a LEGVESZÉLYESEBB eset. ══
+                # KORÁBBI HIBA: itt `continue` állt ("stop nélkül nincs mit karbantartani"),
+                # ezért NEM jött létre állapot -> a karbantart_stopokat is kihagyta
+                # ("nincs mentett pozíció-állapot") -> a stop-pótló őr SOHA nem futott le rá.
+                # Vagyis pont ott nem volt védelem, ahol a legnagyobb szükség lett volna:
+                # egy védtelen pozíció NÉMÁN átcsúszott a rendszeren (pl. app-újraindítás
+                # után, ha a bracket stop lába közben törlődött).
+                # MOST: friss ATR-t számolunk, és a JELENLEGI árból származtatunk egy
+                # védelmi szintet, hogy a stop-pótló őrnek legyen mit beküldenie.
+                becsult_atr = _friss_atr(symbol, belepes)
+                jelenlegi = float(getattr(p, "current_price", 0) or belepes)
+                tav = sl_atr * becsult_atr
+                nyers = (jelenlegi - tav) if oldal == "long" else (jelenlegi + tav)
+                stop = tickre_kerekit(max(nyers, 0.0), crypto=cr.is_crypto(symbol))
+                log_error(symbol, f"VÉDTELEN POZÍCIÓ észlelve állapot-helyreállításkor "
+                                  f"(nincs stop a brókernél) — pótlási szint: {stop}")
+
+            # A `belepes` itt a bróker avg_entry_price-a, vagyis MÁR a tényleges
+            # fill — a horgony ezért eleve 'fill'. Az sl_atr eltevése így is kell:
+            # egy későbbi rész-fill eseménynél ebből számol a stream.
+            pstate.belepes_mentese(symbol, oldal, belepes, becsult_atr, stop,
+                                   sl_atr=sl_atr, horgony="fill")
             potolt.append(symbol)
         except Exception as e:
             log_error(symbol, f"Állapot-helyreállítás sikertelen: {e}")
@@ -388,10 +612,32 @@ def karbantart_stopokat(nyitott, trail_atr, breakeven, sl_atr):
     eredmenyek, kihagyasok, potlasok = [], [], []
     for symbol, poz in nyitott.items():
         try:
+            # ══ ZÁRÁS FOLYAMATBAN? AKKOR NE NYÚLJUNK HOZZÁ ══
+            # A 2026-09-04-i eset: a záró rutin 17:18:04-kor törölte a stopokat, mi
+            # 17:18:05-07-kor mind a hármat visszatettük, 17:18:23-kor pedig a záró
+            # rutin megint törölte őket. Tizenkilenc másodperc önmagunk elleni harc,
+            # három fölösleges megbízás — és ha a zárás elakadt volna, három POZÍCIÓ
+            # NÉLKÜLI stop marad a brókernél, ami nem véd, hanem nyit.
+            # A jelölés LEJÁR (position_state.ZARAS_JELOLES_MP), tehát egy beragadt
+            # zárás nem tudja tartósan kikapcsolni a védelmet.
+            if pstate.zarodik(symbol):
+                kihagyasok.append((symbol, "zárás van folyamatban — a stop-kezelés szünetel"))
+                continue
+
             allapot = pstate.betolt(symbol)
             if not allapot:
-                # Olyan pozíció, amit nem ez a bot nyitott (vagy régebbi verzió)
-                kihagyasok.append((symbol, "nincs mentett pozíció-állapot"))
+                # Olyan pozíció, amit nem ez a bot nyitott (vagy régebbi verzió).
+                # MÁSODIK VÉDELMI RÉTEG: állapot nélkül sem hagyjuk némán elmenni —
+                # legalább azt ellenőrizzük, VAN-E stopja. Ha nincs, az VÉSZHELYZET,
+                # és hangosan jelezzük (a néma 'kihagyás' korábban elrejtette ezt).
+                if keres_stop_megbizast(symbol) is None:
+                    mi_van = " | ".join(megbizas_diagnosztika(symbol)) or "EGYETLEN élő megbízás sincs"
+                    kihagyasok.append((symbol, f"🚨 VÉDTELEN — nincs stop ÉS nincs mentett "
+                                               f"állapot · brókernél: {mi_van}"))
+                    log_error(symbol, f"VÉDTELEN POZÍCIÓ: nincs stop és nincs mentett állapot "
+                                      f"— élő megbízások: {mi_van}")
+                else:
+                    kihagyasok.append((symbol, "nincs mentett pozíció-állapot (de van stop)"))
                 continue
 
             jelenlegi_ar = float(poz.current_price)
@@ -419,6 +665,11 @@ def karbantart_stopokat(nyitott, trail_atr, breakeven, sl_atr):
                     log_decision("A", symbol, cel, "STOP-PÓTLÁS", 0, cel, None,
                                  vegrehajtva=True,
                                  megjegyzes=f"hiányzó stop pótolva — a brókernél volt: {mi_van}")
+                elif nem_vedtelen_ok(uzenet):
+                    # NEM védtelenség: a bróker szerint nincs mit védeni (zárul vagy
+                    # már lezárult). Se riasztás, se hibanapló — csak tájékoztatás.
+                    tiszta = uzenet.replace(NEM_VEDTELEN_ELOTAG, "").strip()
+                    kihagyasok.append((symbol, f"stop nem kell — {tiszta}"))
                 else:
                     kihagyasok.append((symbol, f"⚠️ VÉDTELEN — nincs stop és a pótlás "
                                                f"sem sikerült: {uzenet} · brókernél: {mi_van}"))
@@ -434,9 +685,18 @@ def karbantart_stopokat(nyitott, trail_atr, breakeven, sl_atr):
                                            f"stop marad {allapot.get('stop')}"))
                 continue
 
+            # ÉRVÉNYESSÉG: a piac túloldalára eső stopot a piac közelébe vágjuk (különben
+            # az Alpaca elutasítja: "must be <= base_price - 0.01"), és csak a nyereség
+            # irányába mozdítunk. A capped stop a következő tick-en kiszállat — a trail szándéka.
+            regi = allapot.get("stop")
+            uj_stop, mozdithato = ervenyes_trailing_stop(
+                uj_stop, jelenlegi_ar, allapot["oldal"], regi, crypto=cr.is_crypto(symbol))
+            if not mozdithato:
+                kihagyasok.append((symbol, f"a trail a piac túloldalára esne; a régi stop "
+                                           f"({regi}) legalább annyira szoros — marad"))
+                continue
             trading_client.replace_order_by_id(
                 stop_megbizas.id, ReplaceOrderRequest(stop_price=uj_stop))
-            regi = allapot.get("stop")
             pstate.stop_frissites(symbol, uj_stop)
             eredmenyek.append((symbol, regi, uj_stop))
         except Exception as e:
@@ -597,18 +857,79 @@ if eszkozosztaly == "Kriptó" and not selected_symbols:
 # Veszélyhelyzeti Kill Switch (Pánikgomb)
 st.sidebar.divider()
 st.sidebar.subheader("🚨 Vészhelyzet")
+
+# ── LEÁLLÍTÁS-ŐR (2026-08-26-i eset) ──
+# Az appot a napvégi zárás előtt állították le; a TSLA short éjszakára nyitva
+# maradt, a DAY stop lejárt, és semmi nem figyelmeztetett. Ez a doboz ÁLLANDÓAN
+# mutatja: van-e nyitott pozíció, és mikor jön a napvégi zárás — hogy a leállítás
+# előtt lásd, mit hagynál őrizetlenül.
+try:
+    _lo_pozik = get_nyitott_poziciok()
+except Exception:
+    _lo_pozik = {}
+if _lo_pozik:
+    _lo_lista = ", ".join(f"{s} ({float(p.qty):+g})" for s, p in _lo_pozik.items())
+    st.sidebar.error(
+        f"⛔ **NE állítsd le az appot!** {len(_lo_pozik)} nyitott pozíció: {_lo_lista}.\n\n"
+        f"Leállítás előtt zárd a pozíciókat (lenti gomb), vagy várd meg a napvégi "
+        f"zárást. A bróker-oldali stop GTC (éjszaka is él), de trailing és napvégi "
+        f"zárás CSAK futó app mellett van.")
+else:
+    st.sidebar.success("✅ Nincs nyitott pozíció — az app biztonságosan leállítható.")
+
 if st.sidebar.button("MINDEN POZÍCIÓ LEZÁRÁSA", type="primary"):
+    # A kill switch is TÖRLI a stopokat, mielőtt zárna — tehát ugyanaz a
+    # versenyhelyzet fenyegeti, mint a zar_poziciot-ot (2026-09-04). Ezért itt is
+    # jelöljük a szimbólumokat, mielőtt bármit is küldenénk.
+    _kill_symbols = list(_lo_pozik.keys())
+    _kill_ok = False          # a `finally` is olvassa
+    for _s in _kill_symbols:
+        pstate.zaras_indul(_s)
     try:
-        trading_client.close_all_positions(cancel_orders=True) 
+        trading_client.close_all_positions(cancel_orders=True)
+        _kill_ok = True
         st.sidebar.error("KILL SWITCH AKTIVÁLVA: Minden pozíció lezárva, megbízások törölve!")
+        # AUDIT-NYOM: a kill switch korábban SEMMIT nem naplózott. A 2026-09-03/04-i
+        # elemzésnél emiatt nem lehetett eldönteni a naplóból, hogy egy tömeges zárást
+        # a profit-védő, a napvégi zárás vagy ez a gomb indított — pedig ez a nap
+        # legfontosabb eseménye. Minden pozíció-záró útnak nyomot kell hagynia.
+        for _s in _kill_symbols:
+            log_decision("A", _s, 0, "ZÁRÁS", 0, None, None, vegrehajtva=True,
+                         megjegyzes="pozíció zárva (KILL SWITCH — kézi tömeges zárás)")
+        notif.ertesit("🛑 KILL SWITCH",
+                      f"Minden pozíció lezárva: {', '.join(_kill_symbols) or '(nem volt nyitott)'}")
     except Exception as e:
         st.sidebar.error(f"Hiba a lezárás során: {e}")
+        log_error("KILL-SWITCH", f"tömeges zárás sikertelen: {e}", throttle=False)
+    finally:
+        # SIKERES tömeges zárásnál hagyjuk LEJÁRNI a jelölést: a hívás visszatérése
+        # csak a befogadást jelenti, a fillek másodpercekkel később zárulnak le, és
+        # addig a pozíciók stop nélkül léteznek (2026-09-28, MSFT-eset).
+        # SIKERTELENNÉL azonnal feloldjuk — ott a pozíciók nyitva maradtak.
+        if not _kill_ok:
+            for _s in _kill_symbols:
+                pstate.zaras_vege(_s)
 
 st.sidebar.divider()
 
 # Automatizálási beállítások
 st.sidebar.subheader("Automatizálás")
 eles_kereskedes = st.sidebar.toggle("Éles Végrehajtás Engedélyezése", value=False)
+# EGYPÉLDÁNYOS ÉLES-ZÁR: ha az ütemezett runner (vagy egy másik app-példány) már
+# élesben kereskedik, itt NEM megy ki megbízás — két éles bot ugyanarra a jelre
+# duplán kötne. Az app ilyenkor megfigyelésre és kézi zárásra használható.
+_masik_eles = elz.masik_eles_bot()
+if eles_kereskedes and _masik_eles:
+    st.sidebar.error(
+        f"⛔ Már fut egy ÉLES bot ({_masik_eles.get('forras')}, PID {_masik_eles.get('pid')}). "
+        "Itt az éles végrehajtás LETILTVA, hogy ne legyen dupla kötés. A pozíciók "
+        "figyelése és a kézi zárás működik.")
+    eles_kereskedes = False
+elif eles_kereskedes:
+    elz.frissit("app")
+elif _masik_eles:
+    st.sidebar.info(f"ℹ️ Élesben most a(z) **{_masik_eles.get('forras')}** kereskedik "
+                    f"(PID {_masik_eles.get('pid')}).")
 auto_refresh = st.sidebar.toggle("Folyamatos Elemző Ciklus", value=False)
 refresh_interval = st.sidebar.number_input("Elemzési ciklus (másodperc)", min_value=30, value=300,
                                            help="Az LLM-lánc ilyen ritkán fut — ez a drága művelet.")
@@ -657,7 +978,17 @@ max_egyideju_pozicio = st.sidebar.number_input(
 korrelacio_szuro = st.sidebar.toggle(
     "Korreláció-szűrő", value=True,
     help="Egy korrelációs csoportból (pl. QQQ/SPY/IWM/DIA/XLK) egyszerre csak egy "
-         "pozíció — a többszörözött azonos fogadás nem diverzifikáció.")
+         "pozíció — a többszörözött azonos fogadás nem diverzifikáció. Az azonos "
+         "alaptermékű termékeket (SOXL/SOXS, QQQ/TQQQ, GOOG/GOOGL) mindig kizárja.")
+max_korrelacio = st.sidebar.slider(
+    "Hozam-korreláció küszöb (|ρ|)", min_value=0.80, max_value=1.00,
+    value=float(MAX_HOZAM_KORRELACIO), step=0.01, disabled=not korrelacio_szuro,
+    help="Két termék gyertyánkénti hozamának korrelációja e fölött = gyakorlatilag "
+         "ugyanaz a fogadás (a térképen nem szereplő tőkeáttételes/inverz párokra). "
+         "Mérés (15 perces hozam): QQQ/TQQQ 0,999 · SOXL/SOXS −0,994 · GOOG/GOOGL "
+         "0,983, de SOXL/AMD 0,946 · AMD/MU 0,796. A 0,97 csak a 'szinte azonosakat' "
+         "tiltja; lejjebb véve már szektortársakat is kizár (az stratégiaváltás). "
+         "1,00 = kikapcsolva.")
 
 # --- A/B KERESKEDÉSI MÓD ---
 # Mindkét ág döntése MINDEN ciklusban naplózódik (logs/trades_A.csv, trades_B.csv),
@@ -675,6 +1006,43 @@ min_score = st.sidebar.slider(
     help="Hány szabálynak kell egyetértenie a belépéshez. A 2026-01–07 portfólió-visszamérés "
          "szerint az él KIZÁRÓLAG a 6/6-nál van (min_score=6: +4,4%, min_score=4: -11,7%). "
          "Ezért az alap most 6.")
+konfluencia_mod = st.sidebar.selectbox(
+    "Konfluencia-mód (A ág)",
+    options=["6/6", "kapu_2_3", "auto"],
+    format_func=lambda x: {"6/6": "6/6 — klasszikus (mind a 6 jel szavaz)",
+                           "kapu_2_3": "Kapu + 2/3 irány (ÉLES ALAP)",
+                           "auto": "Auto — rezsim-váltó (trendben 2/3, oldalazásban 6/6)"}[x],
+    index=1,   # kapu_2_3 az éles alap (2026-08-18-tól, tudatos döntés)
+    help="6/6: a bevált, alapértelmezett modell. Kapu+2/3: az irány nélküli jelek "
+         "(ADX, volatilitás, volumen) KEMÉNY SZŰRŐK, és csak az irányos jelek "
+         "(SMA50/200, RSI) szavaznak; elég a többség (2/3). Auto: erős trendben "
+         "(magas ADX) a lazább 2/3, oldalazásban a szigorú 6/6 — jelenként dönt. "
+         "A walk-forward szerint a lazítás CSAK trendben segített. "
+         "AJÁNLÁS: előbb PAPER számlán, a 6/6 mellett fusson.")
+# ÉLES ALAP 2026-11-07-től: 3 (csak 3/3-as jel). A teljes futási történet (135 valós
+# kötés, 323 szabály-jel) szerint a 2/3-as jelek voltak a leggyengébbek: a 29 valós
+# 2/3-as kötés átlaga −0,20R (mindkét félévben negatív), az AI által jóváhagyott
+# 2/3-asoké −0,37R; a szimulációban kihagyásuk +0,03–0,05R/jel. NEM szignifikáns
+# (p≈0,2) — a döntési napló a pontszámot továbbra is rögzíti, így a 2/3-as jelek
+# "árnyékban" tovább mérhetők. Lásd strategia_elemzes/.
+irany_kuszob = st.sidebar.slider(
+    "Irányos küszöb (kapu-/auto-módban)", min_value=1, max_value=3, value=3,
+    help="A kapu+irány (és auto trend-ág) módban hány irányos jel (SMA50/200, RSI) "
+         "kell a belépéshez. 3 = a 6/6-tal egyenértékű (ÉLES ALAP 2026-11-07-től: a 2/3-as "
+         "jelek voltak a leggyengébbek, −0,20R/kötés); 2 = a nyári lazítás; 1 = már zajos.")
+rezsim_adx_kuszob = st.sidebar.slider(
+    "Rezsim ADX-küszöb (csak auto)", min_value=15.0, max_value=40.0, value=25.0, step=1.0,
+    help="Az 'auto' módban e ADX FELETT tekintjük erős trendnek (lazább 2/3 modell); "
+         "alatta oldalazás (szigorú 6/6). Az ADX-et a jel-gyertyából olvassuk.")
+if konfluencia_mod == "auto":
+    st.sidebar.warning("⚠ Auto rezsim: a visszamérés szerint ez a leggyengébb a három közül "
+                       "(a 2/3 hozamának töredéke, de annak drawdownja).")
+elif konfluencia_mod == "kapu_2_3" and irany_kuszob >= 3:
+    st.sidebar.caption("Kapu + 3/3 (éles alap 2026-11-07-től): a kapuk és mind a 3 irányos "
+                       "jel kell — egyenértékű a 6/6-tal. A 2/3-as jelek a naplóban tovább mérhetők.")
+elif konfluencia_mod == "kapu_2_3":
+    st.sidebar.caption("Kapu+2/3: több kötés és magasabb visszamért hozam, "
+                       "de nagyobb szórás — oldalazó piacon rosszabb lehet a 6/6-nál.")
 kripto_trend_szuro = st.sidebar.toggle(
     "Kriptó trend-szűrő (csak emelkedő SMA200 felett)", value=True,
     help="A kriptó long-only; eső piacon strukturálisan veszít. Bekapcsolva csak akkor "
@@ -723,6 +1091,26 @@ max_spread_atr = st.sidebar.number_input(
     "Max. spread (az ATR %-ában)", min_value=1.0, max_value=100.0, value=10.0, step=1.0,
     help="A stopod 2×ATR. Ha a spread az ATR 10%-a, az oda-vissza ~0,1R költség.")
 
+# --- DRIFT-SZŰRŐ (elavult jel) ---
+# A jel a gyertyazáró árból születik, de a gyertya lezárultáig újraértékelődik.
+# Ha közben az ár elszaladt, a jel-árhoz kötött stop és méret hibás kockázatot ad.
+drift_szuro = st.sidebar.toggle(
+    "Drift-szűrő (elavult jel)", value=True,
+    help="Ha az élő ár messze járt már a jel-ártól, a jel elavult — kihagyjuk. "
+         "Mérés: 51 élő belépésből 18-nál >25%-kal tért el a valós kockázat a tervtől.")
+max_drift_atr = st.sidebar.number_input(
+    "Max. jel-drift (az ATR %-ában)", min_value=10.0, max_value=300.0,
+    value=float(ex.MAX_JEL_DRIFT_ATR_PCT), step=10.0,
+    help="A stop 2×ATR-re van. Fél ATR elmozdulás már ~25%-kal rontja el a "
+         "stop-távolságot, és vele a tervezett 1%-os kockázatot.")
+belepo_max_var = st.sidebar.number_input(
+    "Belépő max. várakozás (mp)", min_value=15, max_value=900,
+    value=int(ex.BOT_BELEPO_MAX_VAR_MP), step=15,
+    help="Ha a limit-belépő ennyi idő alatt SEMMIT nem teljesül, a bot törli "
+         "(a stop- és a cél-lábbal együtt). 2026-10-21: egy nem teljesült MSTR-"
+         "belépő másnap nyitáskor, a bot leállása alatt teljesült. A napvégi "
+         "zárási ablakban minden függő belépő törlődik.")
+
 # --- JELÖLTSZŰRŐ ---
 # A spread-szűrő a BELÉPÉSNÉL fog meg egy rossz papírt — de addigra már
 # elment rá az elemzés és 3 LLM-hívás. Ez a szűrő ELŐBB dönt: bekerülhet-e
@@ -744,6 +1132,15 @@ jsz_max_atr_pct = st.sidebar.number_input(
 jsz_min_ar = st.sidebar.number_input(
     "Min. ár ($) — jelöltszűrő", min_value=0.0, max_value=100.0, value=5.0, step=1.0,
     help="Penny stockok kizárása. Kriptóra nem vonatkozik (tört mennyiség).")
+jsz_min_atr_pct = st.sidebar.number_input(
+    "Min. ATR (az ár %-ában)", min_value=0.0, max_value=2.0,
+    value=float(jlt.MIN_ATR_PCT), step=0.05,
+    help="Túl csendes papírok kizárása: ha az ATR kicsi, a stop (2×ATR) nagyon közel "
+         "kerül az árhoz. Mérés (141 valós kötés, 15 perces gyertya): 0,45% alatt "
+         "45 kötés átlaga −0,28R mindkét félévben, felette +0,08R. Ígéretes, de NEM "
+         "bizonyított (p = 0,009 egy tesztben, ~20 összevetésből). A kiszűrt jel a "
+         "naplóba kerül. 0 = kikapcsolva. Órás gyertyán a küszöb nincs kalibrálva. "
+         "Kriptóra nem vonatkozik.")
 
 # --- VALÓS IDEJŰ MEGBÍZÁS-STREAM ---
 # A Streamlit minden interakciónál újrafuttatja a scriptet, de a stream
@@ -752,6 +1149,33 @@ stream_be = st.sidebar.toggle(
     "Valós idejű megbízás-stream", value=True,
     help="WebSocket kapcsolat: a bróker AZONNAL szól a kitöltésekről. Ez szünteti "
          "meg a 'megbízás bement, de a pozíció még nem látszik' versenyhelyzetet.")
+def _stop_ujrahorgonyzas(symbol, uj_stop):
+    """A bróker-oldali stop áthelyezése a TÉNYLEGES fill-árhoz igazított szintre.
+
+    A stream hívja, amikor egy belépés teljesült (lásd trade_stream._belepes_fill).
+    Működik a bracket stop-lábára és a kriptó külön stop megbízására is — mindkettőt
+    a `keres_stop_megbizast` találja meg.
+    """
+    try:
+        stop_megbizas = keres_stop_megbizast(symbol)
+        if stop_megbizas is None:
+            # Nincs mit módosítani: a stop-pótló őr a következő körben úgyis
+            # a MENTETT (már újrahorgonyzott) szintre teszi ki.
+            return False, "nincs élő stop megbízás — a pótló őr fogja kitenni"
+        uj = tickre_kerekit(float(uj_stop), crypto=cr.is_crypto(symbol))
+        trading_client.replace_order_by_id(
+            stop_megbizas.id, ReplaceOrderRequest(stop_price=uj))
+        log_decision("A", symbol, uj, "STOP-ÚJRAHORGONYZÁS", 0, uj, None,
+                     vegrehajtva=True,
+                     megjegyzes="a stop a tényleges fill-árhoz igazítva "
+                                "(a tervezett kockázat visszaállítása)")
+        return True, f"stop -> {uj}"
+    except Exception as e:
+        return False, str(e)[:120]
+
+
+tstream.set_stop_modosito(_stop_ujrahorgonyzas)
+
 if stream_be:
     tstream.indit(paper=True)
 _sallapot = tstream.allapot()
@@ -774,13 +1198,33 @@ st.sidebar.divider()
 st.sidebar.subheader("☀️ Daytrade mód")
 timeframe_nev = st.sidebar.selectbox("Gyertya idősík", options=["1 óra", "15 perc"],
                                      help="Daytradinghez a 15 perces a tipikus.")
-session_szuro = st.sidebar.toggle("Kereskedési idő-szűrő (NY 10:00–15:30)", value=True,
-                                  help="A nyitás utáni és zárás előtti zajos fél órákban nincs belépés.")
+session_szuro = st.sidebar.toggle("Kereskedési idő-szűrő (NY 10:00–14:00)", value=True,
+                                  help="A nyitás utáni zajos fél órában és 14:00 NY után nincs új belépés (a nyitott pozíciók kezelése nem változik).")
 napvegi_zaras = st.sidebar.toggle("Napvégi zárás (minden pozíció)", value=True,
                                   help="Daytrade botnál kötelező: a nyitási gap átugorhatja a stopot, "
                                        "mert az csak nyitás után aktiválódik újra.")
-zaras_elott_perc = st.sidebar.number_input("Zárás a piaczárás előtt (perc)", min_value=1,
-                                           max_value=120, value=10)
+overnight_tartas = st.sidebar.toggle("…de az erős NYERŐT tartsd overnight (swing)", value=False,
+                                     help="BE: az EOD-nál a jól nyerő (≥ min R), earnings-mentes RÉSZVÉNY-pozíciókat "
+                                          "NEM zárja, hanem overnight tartja (bróker-stoppal). FIGYELEM: GAP-KOCKÁZAT, "
+                                          "és ez NEM visszamért üzemmód. Alapból KI.")
+overnight_min_r = st.sidebar.number_input("Overnight: min. nyereség (R)", min_value=0.0, value=1.0, step=0.5)
+overnight_max_napok = st.sidebar.number_input("Overnight: max tartási nap", min_value=1, value=3)
+overnight_max_db = st.sidebar.number_input("Overnight: max párhuzamos tartott pozíció", min_value=1, value=1)
+# A ZÁRÁSI ABLAK SZÉLESSÉGE — 2026-09-16 tanulsága.
+# Az alapérték 10 perc volt, vagyis a napvégi zárásnak EGYETLEN 10 perces ablaka
+# volt, hogy lefusson. Ha az a tíz perc bármiért kimaradt (böngészőfül, újraindítás,
+# elhúzódó LLM-ciklus, hálózati szünet), nem volt második esély — és nem is szólt
+# senki. Aznap egy MSTR short így ragadt éjszakára:
+#     tervezett kockázat  $527  (a tőke 1%-a, stop 127,35)
+#     valós veszteség   $1 263  — a nyitás 130,90-en gapelt át a stopon
+#     a gap ára           $736  (2,8x ATR csúszás)
+# Egyetlen elmulasztott ablak többe került, mint az azt megelőző hét teljes nyeresége.
+# A szélesebb ablak olcsó: legfeljebb pár perccel korábban zárunk.
+zaras_elott_perc = st.sidebar.number_input(
+    "Zárás a piaczárás előtt (perc)", min_value=1, max_value=120, value=25,
+    help="Ennyivel a tőzsdezárás előtt zárja a pozíciókat. Az ablakon belül minden "
+         "ciklus újrapróbálja, amíg van nyitott pozíció. Szűk ablaknál egyetlen "
+         "kihagyott ciklus éjszakára ragadt pozíciót jelent (2026-09-16: −$1 263).")
 ido_kilepes_perc = st.sidebar.number_input("Időalapú kilépés (perc, 0 = ki)", min_value=0, value=0,
                                            help="Ha a pozíció ennyi ideje áll és nem ért el se stopot, "
                                                 "se célt, lezárjuk. A backtest --max-bars megfelelője.")
@@ -804,6 +1248,37 @@ else:
                                                  help="0 = kikapcsolva. A legfontosabb védelem. "
                                                       "Legyen NAGYOBB egy trade kockázatánál!")
     napi_limit_hely = None
+
+# --- NAPI PROFIT-VÉDŐ (trailing give-back stop a napi eredményre) ---
+profit_vedelem_be = st.sidebar.toggle(
+    "Napi profit-védő (trailing)", value=True,
+    help="Ha a nap eredménye elér egy csúcsot, majd visszaesik a csúcs egy hányada alá, "
+         "a bot ZÁRJA a pozíciókat és leállítja a napot — bezsebeli a nyereség javát. "
+         "A 2026-07-24-i +$498->-$90 visszaesésre válasz.")
+profit_auto_szint = st.sidebar.toggle(
+    "Aktiválási szint automatikusan a tőkéből", value=True,
+    help="BE (ajánlott): a szint a TRADE-KOCKÁZATBÓL számolódik induláskor, így a "
+         "tőkével együtt skálázódik. KI: fix dollárérték. "
+         "MIÉRT: a fix $150 egy $100k számlán már 0,15% — zajszint, ezért a védő "
+         "egy 15 perces nyertest is levághat (2026-08-17: +$181 csúcs -> +$89 zárás).")
+profit_aktivalas_szorzo = st.sidebar.slider(
+    "…a trade-kockázat hányszorosánál élesedjen", min_value=0.25, max_value=3.0,
+    value=1.0, step=0.25,
+    help="1,0 = egy teljes trade-kockázatnyi (1R) nyereség felett élesedik a védelem. "
+         "Kisebb érték = korábban véd (de gyakrabban zár), nagyobb = később.")
+profit_aktivalas_fix = st.sidebar.number_input(
+    "Fix aktiválási szint ($) — ha az automatikus KI", min_value=0, value=150,
+    help="Csak akkor számít, ha az automatikus szint ki van kapcsolva.")
+profit_aktivalas_hely = st.sidebar.empty()   # a számított érték ide kerül (portfólió után)
+profit_aktivalas = profit_aktivalas_fix      # ideiglenes; lentebb felülíródik, ha auto
+profit_megtart_pct = st.sidebar.slider(
+    "A napi csúcs megtartandó hányada (%)", min_value=10, max_value=90, value=50,
+    help="50% = ha a nyereség a napi csúcs fele alá esik, kiszáll. Nagyobb % = szorosabb.")
+profit_folytatas = st.sidebar.toggle(
+    "…de a nap menjen tovább (folytatás mód)", value=True,
+    help="BE: a profit-védő kioldásakor ZÁRJA a pozíciókat és a napi csúcsot a mostani "
+         "szintre állítja (újraélesít), DE a nap FOLYTATÓDIK — jöhet új 6/6 belépés. "
+         "KI: a klasszikus viselkedés (zárás + teljes napi leállás).")
 
 earnings_blackout = st.sidebar.toggle("Earnings-blackout (esemény körül nem lép be)", value=True,
                                       help="Finnhub kulcs kell hozzá. Az esemény-gap a legnagyobb egyedi veszteségforrás.")
@@ -889,9 +1364,9 @@ def _ido_str(perc):
 _ny = pd.Timestamp.now(tz=NY_TZ)
 _bp = pd.Timestamp.now(tz="Europe/Budapest")
 
-# A BELÉPÉSI ablak vége (a session-szűrő szerint), NY idő 15:30
+# A BELÉPÉSI ablak vége (a session-szűrő szerint), NY idő 14:00 (strategy.UTOLSO_BELEPES)
 _ablak_kezd = _ny.normalize() + pd.Timedelta(hours=10)
-_ablak_veg = _ny.normalize() + pd.Timedelta(hours=15, minutes=30)
+_ablak_veg = _ny.normalize() + pd.Timedelta(hours=14)
 _ablakban = session_ok(_ny)
 _ablak_hatra = (_ablak_veg - _ny).total_seconds() / 60 if _ny < _ablak_veg else None
 _ablak_kezdesig = (_ablak_kezd - _ny).total_seconds() / 60 if _ny < _ablak_kezd else None
@@ -917,7 +1392,7 @@ else:
               f"nyitás {pd.Timestamp(kov):%m-%d %H:%M}" if kov is not None else "", delta_color="off")
 
 if _ablakban:
-    i4.metric("⏳ Belépési ablakból", _ido_str(_ablak_hatra), "10:00–15:30 NY", delta_color="off")
+    i4.metric("⏳ Belépési ablakból", _ido_str(_ablak_hatra), "10:00–14:00 NY", delta_color="off")
 elif _ablak_kezdesig is not None:
     i4.metric("⏳ Ablak nyitásig", _ido_str(_ablak_kezdesig), "10:00 NY-kor indul", delta_color="off")
 else:
@@ -959,12 +1434,59 @@ if auto_napi_limit:
             f"🛑 Veszteséglimit: **${napi_max_veszteseg:,.0f}** "
             f"({_lim['veszteseg_pct_tokebol']:.1f}% a tőkéből)")
 
+# --- A PROFIT-VÉDŐ AKTIVÁLÁSI SZINTJE a tényleges portfólióból ---
+# MIÉRT: fix dollárértékkel a védelem a tőkétől függően teljesen mást jelent.
+# $100k-n a $150 mindössze 0,15% — zajszint, ezért egy 15 perces nyertes pozíciót
+# is levághat (2026-08-17: +$181 csúcs -> +$89 zárás, 15 perc után).
+# A trade-kockázatból (1R) számolva a védelem a tőkével EGYÜTT skálázódik.
+if profit_auto_szint and portfolio_val > 0:
+    _trade_kockazat = portfolio_val * (risk_pct / 100.0)
+    profit_aktivalas = round(_trade_kockazat * profit_aktivalas_szorzo, 2)
+    profit_aktivalas_hely.info(
+        f"**Profit-védő (automatikus)**\n\n"
+        f"1R trade-kockázat: **${_trade_kockazat:,.0f}**\n\n"
+        f"🛡️ Élesedik: **${profit_aktivalas:,.0f}** felett "
+        f"({profit_aktivalas_szorzo:g}×R = a tőke {profit_aktivalas/portfolio_val*100:.2f}%-a)\n\n"
+        f"Kiszállás, ha a napi csúcs **{profit_megtart_pct}%-a** alá esik.")
+elif profit_auto_szint:
+    profit_aktivalas_hely.warning("A portfólió értéke még nem ismert — "
+                                  f"átmenetileg a fix ${profit_aktivalas_fix} érvényes.")
+
 # --- NAPI GOVERNOR: profitcél / veszteséglimit ellenőrzése ---
+# NAPI CSÚCS-EREDMÉNY követése (a profit-védő trailinghez). A session_state
+# őrzi a nap folyamán; napváltáskor nullázódik.
+_ma_datum = pd.Timestamp.now().date()
+if st.session_state.get("napi_csucs_datum") != _ma_datum:
+    st.session_state["napi_csucs_datum"] = _ma_datum
+    st.session_state["napi_csucs_pnl"] = napi_pnl
+    st.session_state["profit_vedelem_kilepett"] = False
+st.session_state["napi_csucs_pnl"] = max(st.session_state.get("napi_csucs_pnl", napi_pnl), napi_pnl)
+napi_csucs_pnl = st.session_state["napi_csucs_pnl"]
+
 napi_stop, napi_stop_ok = False, ""
+profit_vedelem_zarni = False        # ha most csúszott át, a pozíciókezelő zárja a pozíciókat
 if napi_cel > 0 and napi_pnl >= napi_cel:
     napi_stop, napi_stop_ok = True, f"Napi profitcél elérve (+${napi_pnl:,.2f}) — ma nincs több belépés. 🎯"
 elif napi_max_veszteseg > 0 and napi_pnl <= -napi_max_veszteseg:
     napi_stop, napi_stop_ok = True, f"Napi veszteséglimit elérve (-${-napi_pnl:,.2f}) — ma nincs több belépés. 🛑"
+elif profit_vedelem_be:
+    _kiszall, _kuszob = profit_vedelem_stop(napi_pnl, napi_csucs_pnl,
+                                            profit_aktivalas, profit_megtart_pct)
+    if _kiszall and not st.session_state.get("profit_vedelem_kilepett"):
+        profit_vedelem_zarni = True                       # a pozíciókezelő zárja a nyitottakat
+        if profit_folytatas:
+            # ZÁR + ÚJRAÉLESÍT: a napi csúcs a mostani szintre áll, a nap MEGY tovább.
+            # Az újraélesítés akadályozza meg, hogy minden körben újra kioldjon (churn).
+            napi_stop_ok = (f"🛡️ Profit-védő: a napi csúcs (+${napi_csucs_pnl:,.0f}) "
+                            f"{profit_megtart_pct}%-a (${_kuszob:,.0f}) alá esett (most +${napi_pnl:,.0f}) "
+                            f"— pozíciók zárva, a kereskedés FOLYTATÓDIK.")
+            st.session_state["napi_csucs_pnl"] = napi_pnl   # csúcs újraélesítés a mostani szintre
+            # FONTOS: NEM állítjuk a napi_stop-ot és NEM a 'kilepett'-et -> később újra élesedhet
+        else:
+            napi_stop = True
+            napi_stop_ok = (f"🛡️ Profit-védő stop: a napi csúcs (+${napi_csucs_pnl:,.0f}) "
+                            f"{profit_megtart_pct}%-a (${_kuszob:,.0f}) alá esett a nyereség "
+                            f"(most +${napi_pnl:,.0f}) — kiszállás és leállás mára.")
 if napi_stop:
     st.sidebar.error(napi_stop_ok)
     # csak egyszer értesítünk naponta (a session_state őrzi)
@@ -983,7 +1505,37 @@ if g2.button("🔄 Pozíciók frissítése"):
 # ======================================================================
 if True:
     aktualis_poziciok = get_nyitott_poziciok()
+    # SZÍVDOBBANÁS: a watchdog innen tudja, hogy a bot él és elérte a brókert.
+    # Minden gyors cikluson lefut, tehát friss marad, amíg a bot dolgozik.
+    heartbeat.ir(portfolio_ertek=portfolio_val, nyitott_poziciok=len(aktualis_poziciok),
+                 broker_ok=True, piac_nyitva=bool(piac.get("nyitva")))
     pstate.tisztitas(set(aktualis_poziciok.keys()))  # lezárt pozíciók állapotának takarítása
+    # REST-REKONCILIÁCIÓ: a stream által (pl. zombi-kapcsolat miatt) kihagyott
+    # kilépések pótlása a naplóban + értesítés + kényszerített újracsatlakozás. Throttle-olt.
+    if stream_be:
+        try:
+            _rekon_potolt = rekon.ellenoriz(trading_client, aktualis_poziciok, paper=True)
+            if _rekon_potolt:
+                st.warning(f"🔧 Rekonciláció: {_rekon_potolt} kihagyott megbízás-esemény "
+                           "pótolva a brókertől (a stream újracsatlakozott).")
+        except Exception as _e:
+            log_error("REKONCILIACIO", _e)
+    # NEM TELJESÜLT BELÉPŐK: ami belepo_max_var mp alatt semmit nem teljesült, törlődik
+    # (stop- és cél-lábbal együtt). Valós eset: 2026-10-21 MSTR — a függő belépő
+    # másnap, a bot leállása alatt teljesült. Bróker-oldali lista alapján dolgozik,
+    # tehát újraindítás után is megtalálja a régi, ottfelejtett megbízást.
+    try:
+        for _t in ex.elavult_belepok_torlese(
+                trading_client, belepo_max_var,
+                ok=f"{belepo_max_var} mp alatt nem teljesült", forras="app",
+                min_kozott_mp=15, kulcs="idokorlat"):
+            st.warning(f"❎ **{_t['symbol']}** — a belépő {belepo_max_var} mp alatt nem "
+                       f"teljesült, törölve (stop- és cél-lábbal együtt).")
+            notif.ertesit(f"❎ Belépő törölve: {_t['symbol']}",
+                          f"A limit-belépő {belepo_max_var} mp alatt nem teljesült — "
+                          "nem jött létre pozíció.")
+    except Exception as _e:
+        log_error("BELEPO-TORLES", _e)
     # Hiányzó állapot pótlása a brókertől (különben nincs stop-kijelzés és trailing)
     _potolt = allapot_helyreallitas(aktualis_poziciok)
     if _potolt:
@@ -1004,14 +1556,83 @@ if True:
             (st.error if "VÉDTELEN" in indok else
              st.warning if "⚠️" in indok or "hiba" in indok else st.caption)(
                 f"🔓 {sym} — a stop nem mozdult: {indok}")
-    # --- NAPVÉGI ZÁRÁS: minden pozíció zárása a piaczárás előtt ---
-    eod_esedekes, hatra_perc = napvegi_zaras_esedekes(piac, zaras_elott_perc)
-    if napvegi_zaras and eod_esedekes and aktualis_poziciok:
-        st.error(f"🌙 **NAPVÉGI ZÁRÁS** — {hatra_perc:.0f} perc a piaczárásig, "
-                 f"{len(aktualis_poziciok)} pozíció zárása...")
+    # --- PROFIT-VÉDŐ KISZÁLLÁS: a napi csúcs alá esett a nyereség ---
+    # Zárja az ÖSSZES pozíciót (kriptót is), és a napi_stop miatt ma nincs több
+    # belépés. Csak egyszer fut le (a flag a session_state-ben).
+    if profit_vedelem_zarni and aktualis_poziciok:
+        st.warning(napi_stop_ok)
         for sym in list(aktualis_poziciok.keys()):
+            try:
+                zar_poziciot(sym, ok="profit-védő kiszállás")
+                st.success(f"🛡️ {sym} lezárva (profit-védő)")
+            except Exception as e:
+                st.error(f"❌ {sym} zárása sikertelen: {e}")
+                log_error(sym, f"Profit-védő zárás hiba: {e}")
+        # HALT módban lezárjuk a napot (nincs újbóli élesedés); FOLYTATÁS módban NEM,
+        # hogy a csúcs-újraélesítés után később ismét védhessen.
+        if not profit_folytatas:
+            st.session_state["profit_vedelem_kilepett"] = True
+        aktualis_poziciok = get_nyitott_poziciok()
+        if st.session_state.get("napi_limit_ertesitve") != pd.Timestamp.now().date():
+            st.session_state["napi_limit_ertesitve"] = pd.Timestamp.now().date()
+            notif.napi_limit(napi_stop_ok)
+
+    # --- NAPVÉGI ZÁRÁS: minden pozíció zárása a piaczárás előtt ---
+    eod_esedekes, hatra_perc, eod_forras = napvegi_zaras_esedekes(piac, zaras_elott_perc)
+
+    # HANGOS JELZÉS, ha tartalékból dolgozunk. A 2026-09-16-i tanulság: a napvégi
+    # zárás elmaradása NÉMA volt, és egy MSTR short átragadt éjszakára. Ha a bróker
+    # naptára nem elérhető, azt tudni kell — akkor is, ha a becslés végül helyes.
+    if eod_forras == "helyi_ora" and aktualis_poziciok:
+        _uz = (f"a bróker naptára NEM elérhető — a napvégi zárás a HELYI órából "
+               f"becsülve ({hatra_perc:.0f} perc a feltételezett zárásig), "
+               f"{len(aktualis_poziciok)} nyitott pozíció")
+        st.error(f"⚠️ **{_uz}**")
+        log_error("NAPVÉGI-ZÁRÁS", _uz)
+        if st.session_state.get("eod_tartalek_ertesitve") != pd.Timestamp.now().date():
+            st.session_state["eod_tartalek_ertesitve"] = pd.Timestamp.now().date()
+            notif.hiba("NAPVÉGI-ZÁRÁS", _uz)
+
+    # FÜGGŐ BELÉPŐK a zárási ablakban: éjszakára egy sem maradhat — pozíció nélkül is
+    # (a 10-21-i MSTR-belépő mögött nem volt pozíció, ezért a zárás nem nyúlt hozzá).
+    if napvegi_zaras and eod_esedekes:
+        try:
+            for _t in ex.elavult_belepok_torlese(trading_client, 0,
+                                                 ok="napvégi takarítás", forras="app",
+                                                 min_kozott_mp=15, kulcs="napveg"):
+                st.warning(f"🌙 **{_t['symbol']}** — függő belépő törölve (napvégi takarítás).")
+        except Exception as _e:
+            log_error("BELEPO-TORLES", _e)
+
+    if napvegi_zaras and eod_esedekes and aktualis_poziciok:
+        st.error(f"🌙 **NAPVÉGI ZÁRÁS** — {hatra_perc:.0f} perc a piaczárásig "
+                 f"({eod_forras}), {len(aktualis_poziciok)} pozíció zárása...")
+        _held = 0
+        for sym, p in list(aktualis_poziciok.items()):
             if cr.is_crypto(sym):
                 continue          # kriptó 24/7 — nincs napvégi zárás
+            # OVERNIGHT (swing): az erős nyerőt (max_db-ig) bent hagyjuk, a többit zárjuk
+            if overnight_tartas and _held < overnight_max_db:
+                _al = pstate.betolt(sym)
+                _r1 = sl_atr * (_al.get("entry_atr") or 0.0) * abs(float(p.qty)) if _al else 0.0
+                _nyr = (float(p.unrealized_pl) / _r1) if _r1 > 0 else 0.0
+                _napok = 0
+                if _al and _al.get("belepes_ido"):
+                    try:
+                        _napok = (pd.Timestamp.now().date() - pd.Timestamp(_al["belepes_ido"]).date()).days
+                    except Exception:
+                        _napok = 0
+                try:
+                    _earn = blackout_aktiv(pd.Timestamp.now(tz="UTC"), get_earnings(sym), 48)[0]
+                except Exception:
+                    _earn = False
+                _tart, _indok = tarthato_overnight(_nyr, _earn, _napok,
+                                                   min_nyereseg_r=overnight_min_r,
+                                                   max_napok=overnight_max_napok)
+                if _tart:
+                    _held += 1
+                    st.info(f"🌙 **{sym}** overnight TARTVA — {_indok}")
+                    continue
             try:
                 zar_poziciot(sym, ok="napvégi zárás")
                 st.success(f"🌙 {sym} lezárva (napvégi zárás)")
@@ -1021,6 +1642,48 @@ if True:
         aktualis_poziciok = get_nyitott_poziciok()
     elif napvegi_zaras and hatra_perc is not None and hatra_perc <= zaras_elott_perc * 3:
         st.info(f"🌙 Napvégi zárás {max(0, hatra_perc - zaras_elott_perc):.0f} perc múlva.")
+
+    # ══════════════════════════════════════════════════════════════════════
+    # ELMULASZTOTT NAPVÉGI ZÁRÁS — a piac BEZÁRT, és maradt részvény-pozíció
+    # ══════════════════════════════════════════════════════════════════════
+    # A VALÓS ESET (2026-09-16 -> 09-17): az MSTR short 21:05-kor nyílt, a napvégi
+    # zárás nem futott le rá, és a pozíció átragadt éjszakára. Másnap a NYITÁS
+    # gapelt át a stopon:
+    #     belépés 124,80 · stop 127,35 · tényleges fill 130,90 (2,8x ATR csúszás)
+    #     tervezett kockázat $527  ->  valós veszteség $1 263 (a terv 2,4-szerese)
+    # A stop nem hibázott: a stop megbízás csak akkor aktiválódik, ha a piac eléri a
+    # szintet, és nyitáskor már 130,90 volt az első kereskedhető ár.
+    #
+    # MIÉRT NEM VOLT ERRE ŐR: a `felugyelo.py` csak akkor nézi az őrizetlen
+    # pozíciókat, ha a BOT ÁLL. Ha a bot FUT, de elmulasztotta a zárást, eddig
+    # SENKI nem szólt. Pedig ez a rosszabb eset: azt hiszed, minden rendben.
+    _zart_piac = bool(piac.get("elerheto")) and not piac.get("nyitva")
+    _bent_ragadt = [s for s in aktualis_poziciok if not cr.is_crypto(s)]
+    if _zart_piac and _bent_ragadt:
+        _reszletek = []
+        for _s in _bent_ragadt:
+            _al = pstate.betolt(_s) or {}
+            _st = _al.get("stop")
+            _reszletek.append(f"{_s} ({_al.get('oldal', '?')}, stop {_st if _st else 'NINCS'})")
+        _uz = (f"A PIAC BEZÁRT, de {len(_bent_ragadt)} részvény-pozíció NYITVA maradt: "
+               f"{', '.join(_reszletek)}. A napvégi zárás elmaradt — innentől CSAK a "
+               f"bróker-oldali GTC stop véd, azt viszont a nyitási gap ÁTUGORHATJA "
+               f"(2026-09-16: a tervezett $527 helyett $1 263 lett a veszteség).")
+        st.error(f"🌙🚨 **ELMULASZTOTT NAPVÉGI ZÁRÁS** — {_uz}")
+        if st.session_state.get("eod_elmulasztva_ertesitve") != pd.Timestamp.now().date():
+            st.session_state["eod_elmulasztva_ertesitve"] = pd.Timestamp.now().date()
+            log_error("NAPVÉGI-ZÁRÁS", _uz, throttle=False)
+            notif.hiba("ELMULASZTOTT NAPVÉGI ZÁRÁS", _uz)
+
+    # A KAPCSOLÓ KIKAPCSOLVA, MIKÖZBEN NYITOTT POZÍCIÓ VAN a zárási ablakban.
+    # 2026-09-16 után nem lehet kérdés, miért maradt nyitva egy pozíció: vagy a
+    # naptár hiányzott (fent riasztunk), vagy a kapcsoló volt kikapcsolva — és
+    # akkor ezt látni kell, nem utólag a naplóból kitalálni.
+    if (not napvegi_zaras) and aktualis_poziciok and eod_esedekes:
+        _uz = (f"a napvégi zárás KI van kapcsolva, és {len(aktualis_poziciok)} pozíció "
+               f"nyitva van a zárási ablakban — éjszakára ragadhat (gap-kockázat)")
+        st.error(f"🌙 **{_uz}**")
+        log_error("NAPVÉGI-ZÁRÁS", _uz)
 
     # --- IDŐALAPÚ KILÉPÉS: túl régóta álló pozíciók zárása ---
     if ido_kilepes_perc and aktualis_poziciok:
@@ -1117,7 +1780,11 @@ if True:
     _esemenyek = tstream.utolso_esemenyek(15)
     if _esemenyek:
         with st.expander(f"📡 Megbízás-események élőben ({tstream.allapot()['esemenyek']} összesen)"):
-            st.dataframe(pd.DataFrame(_esemenyek), hide_index=True, use_container_width=True)
+            # Arrow-biztos megjelenítés: a 'qty'/'ar'/'pozicio_qty' oszlopok vegyesek
+            # (fill-nél float, egyéb eseménynél üres), ezért stringgé alakítjuk — különben
+            # a pyarrow "Expected bytes, got a 'float' object" hibát dob a kirajzoláskor.
+            _df = pd.DataFrame(_esemenyek).astype(str)
+            st.dataframe(_df, hide_index=True, width="stretch")
     st.divider()
 
 # ======================================================================
@@ -1196,7 +1863,9 @@ if _sor:
                     veto_bypass_kuszob=veto_bypass_kuszob,
                     veto_ellentmondas_blokkol=veto_ellentmondas_blokkol,
                     gyertya_perc=60 if timeframe_nev == "1 óra" else 15,
-                    kripto_trend_szuro=kripto_trend_szuro)
+                    kripto_trend_szuro=kripto_trend_szuro,
+                    konfluencia_mod=konfluencia_mod, irany_kuszob=irany_kuszob,
+                    rezsim_adx_kuszob=rezsim_adx_kuszob)
                 _jel = pl.szabaly_jel(df_teljes, symbol, _p)
                 is_cr = _jel.is_crypto
                 atr = _jel.atr if _jel.ervenyes else latest['atr']
@@ -1223,16 +1892,28 @@ if _sor:
                                    bool(_info and _info.get("shortable"))))
                     _kuszob = (jlt.kripto_kuszobok() if is_cr else jlt.Kuszobok(
                         min_bar_forgalom=jsz_min_forgalom * 1e6,
-                        max_atr_pct=jsz_max_atr_pct, min_ar=jsz_min_ar))
+                        max_atr_pct=jsz_max_atr_pct, min_atr_pct=jsz_min_atr_pct,
+                        min_ar=jsz_min_ar))
                     _jok, _jszuro_ok = jlt.megfelel(_metr, _kuszob, irany=a_dontes)
                     if not _jok:
                         # Nem elemezzük tovább: se LLM, se jelölt-státusz.
+                        # A NAPLÓ megőrzi, mit dobtunk el: a szabály irányát/pontját
+                        # ("szabály-jel: ...") és az indikátorokat (ATR!) — enélkül a
+                        # szűrő hatása utólag nem volna mérhető (lásd strategia_elemzes/).
+                        _szj = jlt.szabaly_jel_megjegyzes(a_dontes, a_pont, a_max_pont)
+                        _indik_j = {
+                            "rsi": rsi, "adx": latest.get('adx'), "atr": atr,
+                            "atr_pct": latest.get('atr_pct'), "macd": macd,
+                            "macd_signal": signal, "sma50": sma50,
+                            "sma200": latest.get('sma200'),
+                            "volumen": latest.get('volume'),
+                            "vol_atlag": latest.get('vol_sma20')}
                         a_dontes, a_pont = "KIVÁRÁS", 0
                         kiszurt_jeloltek.append((symbol, _jszuro_ok))
                         log_decision("A", symbol, _jel.ar, "KIVÁRÁS", 0, None, None,
                                      vegrehajtva=False,
-                                     megjegyzes=f"JELÖLTSZŰRŐ: {_jszuro_ok}",
-                                     pont=0, max_pont=_jel.max_pont)
+                                     megjegyzes=f"JELÖLTSZŰRŐ: {_jszuro_ok}{_szj}",
+                                     pont=0, max_pont=_jel.max_pont, indik=_indik_j)
                         continue
 
                 # --- AI ÜGYNÖKÖK — csak akkor hívjuk, ha számít ---
@@ -1338,11 +2019,16 @@ if _sor:
                 else:
                     # A session-szűrő a VALÓS időt nézi, nem a (késleltetett) gyertya időbélyegét
                     session_engedely = (not session_szuro) or session_ok(pd.Timestamp.now(tz="UTC"))
-                    # Esemény-blackout (earnings) — kemény szabály
+                    # Esemény-blackout (earnings) — kemény szabály, FAIL-CLOSED.
+                    # Ha az earnings-adat NEM elérhető (van kulcs, de a lekérés hibázik),
+                    # nem lépünk be: nem tudhatjuk, van-e ma gyorsjelentés, és egy
+                    # earnings-gap átlövi a 2×ATR stopot. Kulcs nélkül az őr tudatosan
+                    # kikapcsolt, olyankor nem tiltunk.
+                    # (ez az ág eleve csak RÉSZVÉNYRE fut — a kriptó fent kilépett)
                     blackout, blackout_indok = (False, "")
                     if earnings_blackout:
-                        blackout, blackout_indok = blackout_aktiv(
-                            latest['timestamp'], get_earnings(symbol), ora_elotte=blackout_orak)
+                        blackout, blackout_indok = get_earnings_dontes(
+                            symbol, latest['timestamp'], blackout_orak)
                     # A piac VALÓS nyitottsága (ünnepnap, hétvége, fél napos zárás is)
                     piac_nyitva = piac["nyitva"] if piac["elerheto"] else False
 
@@ -1499,7 +2185,20 @@ if _sor:
             else:
                 jeloltek.sort(key=lambda e: (e["v_qty"] * e["ar"], e["a_pont"]), reverse=True)
             nyitott_most = get_nyitott_poziciok()
+            # A FÜGGŐ (még nem teljesült) bot-belépő is FOGLALT hely: különben a limit
+            # túlléphető, és ugyanarra a termékre második belépő is kimehetne.
+            try:
+                _fuggo_belepo = ex.fuggo_belepo_symbolok(trading_client) - set(nyitott_most)
+            except Exception as _e:
+                _fuggo_belepo = set()
+                log_error("BELEPO-FUGGO", _e)
+            for _s in _fuggo_belepo:
+                nyitott_most[_s] = None
             szabad_hely = max(0, max_egyideju_pozicio - len(nyitott_most))
+            # A hozam-korrelációhoz: az e ciklusban elemzett termékek gyertyái
+            # (a nyitott pozíciók termékeit is elemezzük, így azok is benne vannak).
+            _hozam_adat = {r["symbol"]: r["df_teljes"] for r in eredmenyek
+                           if r.get("df_teljes") is not None}
 
             st.markdown(f"#### 🎯 Végrehajtás — {len(jeloltek)} jelölt, {szabad_hely} szabad hely")
 
@@ -1526,13 +2225,19 @@ if _sor:
             log_decision("A", "—", 0, "KIOSZTÁS-START", len(jeloltek), None, None,
                          vegrehajtva=False,
                          megjegyzes=(f"{len(jeloltek)} jelölt · {szabad_hely} szabad hely · "
-                                     f"éles={eles_kereskedes} · nyitott={len(nyitott_most)}"))
+                                     f"éles={eles_kereskedes} · nyitott={len(nyitott_most)}"
+                                     + (f" (ebből függő belépő: {', '.join(sorted(_fuggo_belepo))})"
+                                        if _fuggo_belepo else "")))
 
             for rang, e in enumerate(jeloltek, 1):
                 sym = e["symbol"]
                 if sym in nyitott_most:
-                    e["vh_uzenet"] = "🚫 Közben nyílt pozíció ebben a termékben"
-                    _kiosztas_naplo(e, "közben nyílt pozíció")
+                    if sym in _fuggo_belepo:
+                        e["vh_uzenet"] = "🚫 Már van függő belépő megbízás erre a termékre"
+                        _kiosztas_naplo(e, "függő belépő megbízás már van")
+                    else:
+                        e["vh_uzenet"] = "🚫 Közben nyílt pozíció ebben a termékben"
+                        _kiosztas_naplo(e, "közben nyílt pozíció")
                     continue
                 if szabad_hely <= 0:
                     e["vh_uzenet"] = (f"⏸️ Kimaradt — betelt a pozíció-limit "
@@ -1543,7 +2248,8 @@ if _sor:
                 # KORRELÁCIÓ-SZŰRŐ: egy csoportból (pl. US indexek) csak egy pozíció
                 if korrelacio_szuro:
                     konfl, konfl_ok = korrelacios_konfliktus(
-                        sym, set(nyitott_most.keys()), KORRELACIOS_CSOPORTOK)
+                        sym, set(nyitott_most.keys()), KORRELACIOS_CSOPORTOK,
+                        hozamok=_hozam_adat, max_korrelacio=max_korrelacio)
                     if konfl:
                         e["vh_uzenet"] = f"⛓️ Kimaradt — {konfl_ok}"
                         st.info(f"⛓️ **{sym}** kimaradt: {konfl_ok}")
@@ -1612,6 +2318,25 @@ if _sor:
                         st.warning(f"📏 **{sym}** kihagyva: {_sindok}")
                         _kiosztas_naplo(e, _sindok)
                         continue
+
+                # ══ DRIFT-KAPU: elavult-e már a jel? ══
+                # A döntés a GYERTYAZÁRÓ árból született, és a gyertya lezárultáig
+                # (~15 perc) minden ciklusban újraértékelődik — közben az élő ár
+                # elmozdulhat. A stop és a méret viszont a jel-árhoz van kötve, így
+                # a távoli fill elrontja a tervezett 1%-os kockázatot (mérés:
+                # 51 belépésből 18-nál >25% eltérés). Ha a világ továbbment, a jel
+                # már nem érvényes — inkább kihagyjuk.
+                if drift_szuro:
+                    _dok, _dindok = ex.drift_ok(_quote, e["ar"], e["atr"],
+                                                max_drift_atr_pct=max_drift_atr,
+                                                referencia_ar=_friss_ar,
+                                                bar_forgalom=_forgalom)
+                    if not _dok:
+                        e["vh_uzenet"] = f"⏳ Kihagyva — {_dindok}"
+                        st.warning(f"⏳ **{sym}** kihagyva: {_dindok}")
+                        _kiosztas_naplo(e, _dindok)
+                        continue
+
                 if _quote.get("elerheto") and not _megbizhato:
                     st.caption(f"⚠️ {sym} — a quote nem hihető ({_qmert}); "
                                f"a spread-szűrő emiatt NEM blokkol, a limit ár "
@@ -1648,9 +2373,12 @@ if _sor:
                     else:
                         submit_bracket_order(sym, e["v_dontes"], e["v_qty"], e["v_stop"],
                                              e["v_tp"], limit_price=_limit)
+                    # sl_atr és jel_ar ELTÉVE: a fill beérkezésekor ebből horgonyozzuk
+                    # újra a stopot a TÉNYLEGES fill-árhoz (lásd trade_stream._belepes_fill).
                     pstate.belepes_mentese(
                         sym, "long" if e["v_dontes"] == "VÉTEL" else "short",
-                        e["ar"], e["atr"], e["v_stop"])
+                        e["ar"], e["atr"], e["v_stop"],
+                        sl_atr=sl_atr, jel_ar=e["ar"], horgony="jel")
                     e["vegrehajtva"] = True
                     e["vh_uzenet"] = f"✅ Megbízás beküldve ({e['v_qty']}) — {rang}. a rangsorban"
                     notif.belepes(sym, e["v_dontes"], e["v_qty"], e["ar"],

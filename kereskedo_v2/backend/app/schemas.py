@@ -117,11 +117,20 @@ class Parameterek(BaseModel):
     auto_kripto: bool = True                  # zárt részvénypiacnál csak kriptó
     eod_zaras: bool = True                    # napvégi zárás (részvény)
     eod_perc_zaras_elott: int = 15            # ennyi perccel a zárás előtt
+    overnight_tartas: bool = False            # EOD-nál az erős nyerőt overnight tartja (swing, gap-kockázat!)
+    overnight_min_r: float = 1.0              # ennyi R nyereség felett tartható
+    overnight_max_napok: int = 3              # max ennyi napig tartható
+    overnight_max_db: int = 1                 # max ennyi pozíció tartható egyszerre overnight
+    overnight_earnings_ora: int = 48          # earnings ennyi órán belül -> nem tartható
     napi_max_veszteseg_usd: float = 0.0       # abszolút napi $ veszteség-stop (0=ki)
     napi_cel_usd: float = 0.0                 # abszolút napi $ profit-stop (0=ki)
     llm_szuro: bool = False                   # LLM A/B vétó (ha elérhető az LLM)
     llm_pont_kuszob: int = 5                  # e feletti szabály-pontnál az LLM nem vétózhat
     kripto_trend_szuro: bool = True           # kriptót csak emelkedő SMA200 felett
+    profit_vedelem: bool = True               # napi profit-védő (trailing give-back)
+    profit_aktivalas_usd: float = 150.0       # e napi profit felett élesedik
+    profit_megtart_pct: float = 50.0          # a napi csúcs ennyi %-a alá esve kiszáll
+    profit_folytatas: bool = False            # FOLYTATÁS: zár + csúcs-újraélesítés, de a nap megy tovább
 
 
 # --------------------------------------------------------- ügylet / equity

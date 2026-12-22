@@ -51,12 +51,32 @@ def test_lezart_gyertyat_megtartja(piac):
 
 # ------------------------------------------------------- szabály-jel
 def test_jel_azonos_a_kozvetlen_score_entry_vel(piac):
-    """A pipeline pontosan azt adja, mint a közvetlen score_entry hívás."""
-    p = pl.Parameterek(min_score=4, allow_short=True)
-    jel = pl.szabaly_jel(piac, "QQQ", p, most=REGEN)
-    assert jel.ervenyes
-    vart = score_entry(piac.iloc[-2], piac.iloc[-1], allow_short=True, min_score=4)
-    assert (jel.dontes, jel.pont, jel.max_pont) == (vart[0], vart[1], vart[2])
+    """A pipeline pontosan azt adja, mint a közvetlen scorer-hívás — MINDKÉT módban.
+
+    Az éles alapértelmezés 2026-08-18-tól a "kapu_2_3", ezért a módot expliciten
+    megadjuk: az invariáns az, hogy a pipeline a VÁLASZTOTT scorerrel egyezzen.
+    """
+    from strategy import score_entry_iranyos
+
+    # 1) klasszikus 6/6 ág
+    p6 = pl.Parameterek(min_score=4, allow_short=True, konfluencia_mod="6/6")
+    jel6 = pl.szabaly_jel(piac, "QQQ", p6, most=REGEN)
+    assert jel6.ervenyes
+    vart6 = score_entry(piac.iloc[-2], piac.iloc[-1], allow_short=True, min_score=4)
+    assert (jel6.dontes, jel6.pont, jel6.max_pont) == (vart6[0], vart6[1], vart6[2])
+
+    # 2) kapu + irányos ág (az éles alap)
+    pk = pl.Parameterek(irany_kuszob=2, allow_short=True, konfluencia_mod="kapu_2_3")
+    jelk = pl.szabaly_jel(piac, "QQQ", pk, most=REGEN)
+    assert jelk.ervenyes
+    vartk = score_entry_iranyos(piac.iloc[-2], piac.iloc[-1], allow_short=True, min_score=2)
+    assert (jelk.dontes, jelk.pont, jelk.max_pont) == (vartk[0], vartk[1], vartk[2])
+
+
+def test_alapertelmezett_parameterek_a_kapu_agat_hasznaljak(piac):
+    """Paraméter nélkül konstruálva az ÉLES ágnak kell futnia (max_pont = 3)."""
+    jel = pl.szabaly_jel(piac, "QQQ", pl.Parameterek(), most=REGEN)
+    assert jel.ervenyes and jel.max_pont == 3
 
 
 def test_kripto_soha_nem_shortol(piac):

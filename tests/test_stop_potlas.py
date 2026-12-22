@@ -126,10 +126,15 @@ def test_stop_ellenorzes_ervenytelen_bemenet():
 # ==========================================================================
 # 3. A pótló megbízás paraméterei
 # ==========================================================================
-def test_long_pozicio_stopja_SELL_es_DAY():
+def test_long_pozicio_stopja_SELL_es_GTC():
+    """MEGVÁLTOZOTT VISELKEDÉS (2026-08-26): részvényre is GTC, nem DAY.
+
+    A TSLA short éjszakára nyitva maradt, mert az app a napvégi zárás előtt állt
+    le — és a DAY stop a tőzsdezárással LEJÁRT, a pozíció reggelig védtelen volt.
+    A pótolt stop célja a VÉDELEM: annak túl kell élnie az éjszakát is."""
     p = ordr.stop_parameterek("QQQ", 35, 704.96, crypto=False)
     assert p["oldal"] == "sell" and p["qty"] == 35
-    assert p["time_in_force"] == "day"
+    assert p["time_in_force"] == "gtc"
     assert p["stop_price"] == 704.96
 
 

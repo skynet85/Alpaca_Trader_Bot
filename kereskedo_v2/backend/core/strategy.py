@@ -159,6 +159,93 @@ def score_entry(prev, row, allow_short=True, min_score=4,
     return dontes, score, MAX_SCORE, reszletek
 
 
+# Az irányos modell max pontszáma (3 irányos szavazat: SMA50, SMA200, RSI)
+MAX_SCORE_IRANYOS = 3
+
+
+def score_entry_iranyos(prev, row, allow_short=True, min_score=3,
+                        rsi_long_max=70, rsi_short_min=30, adx_min=20,
+                        volumen_kapu=True, volatilitas_kapu=True):
+    """ALTERNATÍV pontozó: az IRÁNYTALAN jelek (ADX, volatilitás, volumen) KEMÉNY
+    KAPUK, és csak az IRÁNYOS jelek szavaznak (SMA50, SMA200, RSI; max 3).
+    6/6 score_entry == ez a modell min_score=3-mal. Lásd v1 strategy.py.
+    Visszaad: (dontes, irany_score, MAX_SCORE_IRANYOS, reszletek).
+    """
+    reszletek = []
+    try:
+        bull_cross = prev['macd'] < prev['signal'] and row['macd'] > row['signal']
+        bear_cross = prev['macd'] > prev['signal'] and row['macd'] < row['signal']
+    except (KeyError, TypeError):
+        return "KIVÁRÁS", 0, MAX_SCORE_IRANYOS, ["hiányzó adat"]
+
+    if not bull_cross and not (bear_cross and allow_short):
+        return "KIVÁRÁS", 0, MAX_SCORE_IRANYOS, ["nincs MACD-kereszteződés"]
+
+    irany = "VÉTEL" if bull_cross else "ELADÁS"
+    price = row['close']
+
+    # KEMÉNY KAPUK (iránytalan jelek)
+    adx = row['adx']
+    if not (pd.notna(adx) and adx > adx_min):
+        return "KIVÁRÁS", 0, MAX_SCORE_IRANYOS, reszletek + [f"- KAPU: ADX <= {adx_min} (nincs trend)"]
+    reszletek.append(f"+ KAPU: ADX > {adx_min}")
+
+    if volatilitas_kapu:
+        ap = row.get('atr_pct') if hasattr(row, 'get') else row['atr_pct']
+        if not (pd.notna(ap) and ATR_PCT_MIN <= ap <= ATR_PCT_MAX):
+            return "KIVÁRÁS", 0, MAX_SCORE_IRANYOS, reszletek + ["- KAPU: volatilitás a sávon kívül"]
+        reszletek.append("+ KAPU: volatilitás egészséges")
+
+    if volumen_kapu:
+        if not (pd.notna(row['volume']) and pd.notna(row['vol_sma20']) and row['volume'] > row['vol_sma20']):
+            return "KIVÁRÁS", 0, MAX_SCORE_IRANYOS, reszletek + ["- KAPU: volumen átlag alatt"]
+        reszletek.append("+ KAPU: volumen átlag felett")
+
+    if pd.isna(row['atr']) or row['atr'] <= 0:
+        return "KIVÁRÁS", 0, MAX_SCORE_IRANYOS, reszletek + ["- nincs érvényes ATR"]
+
+    score = 0
+
+    def szavazat(feltetel, nev):
+        nonlocal score
+        if pd.notna(feltetel) and bool(feltetel):
+            score += 1
+            reszletek.append(f"+ {nev}")
+        else:
+            reszletek.append(f"- {nev}")
+
+    if irany == "VÉTEL":
+        szavazat(price > row['sma50'], "Trend (ár > SMA50)")
+        szavazat(price > row['sma200'], "Nagy idősík (ár > SMA200)")
+        szavazat(row['rsi'] < rsi_long_max, f"RSI < {rsi_long_max} (nem túlvett)")
+    else:
+        szavazat(price < row['sma50'], "Trend (ár < SMA50)")
+        szavazat(price < row['sma200'], "Nagy idősík (ár < SMA200)")
+        szavazat(row['rsi'] > rsi_short_min, f"RSI > {rsi_short_min} (nem túladott)")
+
+    dontes = irany if score >= min_score else "KIVÁRÁS"
+    return dontes, score, MAX_SCORE_IRANYOS, reszletek
+
+
+def score_entry_auto(prev, row, allow_short=True, min_score=2,
+                     rezsim_adx_kuszob=25.0, strict_min_score=6,
+                     rsi_long_max=70, rsi_short_min=30, adx_min=20):
+    """REZSIM-VÁLTÓ: erős trend (ADX>=küszöb) -> kapu+irányos (min_score/3),
+    oldalazás -> szigorú 6/6. Lásd v1 strategy.py. Determinisztikus, jelenkénti."""
+    adx = row.get('adx') if hasattr(row, 'get') else row['adx']
+    eros_trend = pd.notna(adx) and adx >= rezsim_adx_kuszob
+    if eros_trend:
+        d, sc, mx, r = score_entry_iranyos(
+            prev, row, allow_short=allow_short, min_score=min_score,
+            rsi_long_max=rsi_long_max, rsi_short_min=rsi_short_min, adx_min=adx_min)
+        return d, sc, mx, [f"[REZSIM: erős trend, ADX={adx:.0f} -> kapu+{min_score}/3]"] + list(r)
+    d, sc, mx, r = score_entry(
+        prev, row, allow_short=allow_short, min_score=strict_min_score,
+        rsi_long_max=rsi_long_max, rsi_short_min=rsi_short_min, adx_min=adx_min)
+    adx_txt = f"{adx:.0f}" if pd.notna(adx) else "n/a"
+    return d, sc, mx, [f"[REZSIM: oldalazás, ADX={adx_txt} -> szigorú 6/6]"] + list(r)
+
+
 # ----------------------------------------------------------------------
 # POZÍCIÓMÉRET ÉS BRACKET SZINTEK (változatlan logika)
 # ----------------------------------------------------------------------
@@ -363,7 +450,13 @@ def veto_dontes(a_dontes, a_pont, a_max_pont, b_dontes,
     if b_dontes is None:                       # nincs LLM a láncban
         return a_dontes, ""
 
-    nagy_meggyozodes = a_pont >= veto_bypass_kuszob
+    # SKÁLÁZÁS: a küszöb a 6 pontos skálához készült. A kapu+irányos modellben a
+    # maximum 3 — ott egy 5-ös küszöb elérhetetlen lenne, és a vétó-mentesség némán
+    # kikapcsolna. Ezért eltérő maximumnál arányosan skálázunk. (Lásd v1 strategy.py.)
+    kuszob = veto_bypass_kuszob
+    if a_max_pont and a_max_pont != MAX_SCORE:
+        kuszob = veto_bypass_kuszob * (a_max_pont / MAX_SCORE)
+    nagy_meggyozodes = a_pont >= kuszob
     ellentmond = b_dontes in ("VÉTEL", "ELADÁS") and b_dontes != a_dontes
 
     if nagy_meggyozodes and not (ellentmond and veto_ellentmondas_blokkol):
@@ -426,6 +519,19 @@ def napi_limitek(portfolio, risk_pct, veszteseg_szorzo=3.0, cel_szorzo=4.0):
         "veszteseg_pct_tokebol": veszteseg_szorzo * risk_pct,
         "cel_pct_tokebol": cel_szorzo * risk_pct,
     }
+
+
+def profit_vedelem_stop(napi_pnl, napi_csucs, aktivalas_usd=150.0, megtart_pct=50.0):
+    """
+    NAPI PROFIT-VÉDŐ ('give-back') TRAILING STOP a teljes napi eredményre.
+    Ha a profit a napi csúcs megtart_pct%-a alá esik (miután a csúcs átlépte az
+    aktivalas_usd szintet), kiszállunk és leállítjuk a napot.
+    Visszaad: (kiszallas, kuszob).
+    """
+    if napi_csucs is None or napi_csucs < aktivalas_usd or napi_csucs <= 0:
+        return False, None
+    kuszob = napi_csucs * (megtart_pct / 100.0)
+    return (napi_pnl <= kuszob), round(kuszob, 2)
 
 
 def toke_szukseglet(napi_cel, trades_per_day=2, win_rate=0.45, rr=2.0,

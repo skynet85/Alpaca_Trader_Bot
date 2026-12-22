@@ -1,26 +1,60 @@
-# Titkos kulcsok - SOHA ne kerüljön verziókezelésbe
-.env
+# ============================================================
+#  NYILVÁNOS TÁROLÓ — csak kód, tesztek és dokumentáció
+# ============================================================
 
-# Python
+# --- Titkos kulcsok: SOHA ne kerüljön verziókezelésbe ---
+.env
+.env.*
+!.env.example
+
+# --- Futási adatok (számla, kötések, LLM-válaszok, zárfájlok) ---
+logs/
+*.lock
+heartbeat.json
+pozicio_allapot.json
+
+# --- Python / virtuális környezetek ---
 __pycache__/
 *.pyc
 venv/
 .venv/
+mcp_venv/
+.pytest_cache/
 
-# Futási naplók (lokális adat)
-logs/
-
-# Adatbázis (lokális perzisztencia)
+# --- Adatbázis (lokális perzisztencia) ---
 *.db
+*.db-journal
 
-# Node / frontend (ha a v2-t buildeled)
+# --- Generált eredmények (backtest, elemzés) ---
+*.csv
+*.xlsx
+*.pkl
+backtest_*_eredmeny*
+strategia_elemzes/
+
+# --- Heti riportok, LinkedIn-anyagok, képek (személyes tartalom) ---
+linkedin_*
+heti_merleg_*.png
+tabla_*.png
+keplet_tabla_*.png
+ab_teszt_*.png
+bot_vs_index_*.png
+trading_grafikon.png
+backtest_szabaly_grafikon.png
+
+# --- Nem a bothoz tartozó / helyi anyagok ---
+3D_spartai_harcos/
+oktato/
+Kereskedo_Bot_Oktatoanyag.html
+
+# --- Node / frontend (kereskedo_v2) ---
 node_modules/
 kereskedo_v2/frontend/dist/
 
-# LibreOffice / Excel átmeneti lock-fájlok
+# --- LibreOffice / Excel átmeneti lock-fájlok ---
 .~lock.*#
 
-# Szerkesztő / OS
+# --- Szerkesztő / OS ---
 .vscode/
 .idea/
 .DS_Store

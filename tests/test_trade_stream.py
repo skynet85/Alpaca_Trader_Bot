@@ -120,7 +120,7 @@ def test_hibas_esemeny_nem_all_meg():
 # ------------------------------------------------------------- indítás
 def test_indit_idempotens(monkeypatch):
     """Kétszeri indítás nem indít két szálat (Streamlit újrafuttatás!)."""
-    monkeypatch.setattr(ts, "_futtat", lambda paper=True: None)
+    monkeypatch.setattr(ts, "_futtat", lambda *a, **k: None)
     assert ts.indit() is True
     assert ts.indit() is False
     ts.leallit()

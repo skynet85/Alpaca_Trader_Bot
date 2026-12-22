@@ -38,7 +38,8 @@ def _stubok():
     for nev in ["OrderSide", "TimeInForce", "OrderClass", "QueryOrderStatus"]:
         setattr(sys.modules["alpaca.trading.enums"], nev,
                 types.SimpleNamespace(BUY="buy", SELL="sell", DAY="day",
-                                      BRACKET="bracket", OPEN="open", ALL="all"))
+                                      BRACKET="bracket", OPEN="open", ALL="all",
+                                      CLOSED="closed"))
 
     class TimeFrame:
         Day, Hour, Minute = "d", "h", "m"

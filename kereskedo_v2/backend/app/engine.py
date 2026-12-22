@@ -74,6 +74,8 @@ class Motor:
         self._nap: str = ""                            # az aktuális kereskedési nap
         self._napi_realizalt: float = 0.0              # ma realizált P/L
         self._nap_leallt: bool = False                 # napi limit elérve?
+        self._napi_csucs: float = 0.0                  # a nap eddigi legjobb P/L (profit-védő)
+        self._profit_vedelem_kilepett: bool = False    # a profit-védő kiszállt-e ma
         self._rezsim: dict = {"rezsim": "ISMERETLEN", "kockazat_szorzo": 1.0}
         self._rezsim_frissitve: float = 0.0
         self._earnings: dict[str, list] = {}           # symbol -> earnings dátumok (cache)
@@ -177,6 +179,9 @@ class Motor:
                 await self._naplo("info", f"{z.symbol} zárva — {z.ok} ({z.pl:+.2f})")
             self._napi_ellenoriz()
 
+        # 1b. NAPI PROFIT-VÉDŐ (trailing give-back): a napi csúcs alá esve zár + leáll
+        await self._profit_vedelem()
+
         # 2. nyitott pozíciók kezelése (trailing + hiányzó stop pótlása)
         await self._poziciokat_kezel()
 
@@ -222,8 +227,9 @@ class Motor:
                 stop = (p.belepes_ar - self.params.sl_atr * entry_atr if oldal == "long"
                         else p.belepes_ar + self.params.sl_atr * entry_atr)
                 ok, uz = self.broker.stop_potlas(p.symbol, stop)
-                await self._naplo("warn" if ok else "error",
-                                  f"{p.symbol} hiányzó stop pótlása: {uz}")
+                # A sikertelenség nem mindig baj: ha nincs mit védeni, az nem hiba.
+                szint = "warn" if ok else ("info" if "[NEM-VÉDTELEN]" in str(uz) else "error")
+                await self._naplo(szint, f"{p.symbol} hiányzó stop pótlása: {uz}")
                 continue
             # trailing stop
             jelenlegi_stop = getattr(self.broker, "_stopok", {}).get(p.symbol)
@@ -232,9 +238,14 @@ class Motor:
                 trail_atr=self.params.trail_atr, breakeven=self.params.breakeven,
                 sl_atr=self.params.sl_atr, crypto=p.is_crypto)
             if uj is not None:
-                ok, uz = self.broker.stop_csere(p.symbol, uj)
-                if ok:
-                    await self._naplo("info", f"🔒 {p.symbol}: stop feljebb húzva → {uj}")
+                # a piac túloldalára eső stopot a piac közelébe vágjuk (Alpaca-kompatibilis),
+                # és csak a nyereség irányába mozdítunk
+                uj, mozdithato = strat.ervenyes_trailing_stop(
+                    uj, p.jelenlegi_ar, oldal, jelenlegi_stop, crypto=p.is_crypto)
+                if mozdithato:
+                    ok, uz = self.broker.stop_csere(p.symbol, uj)
+                    if ok:
+                        await self._naplo("info", f"🔒 {p.symbol}: stop feljebb húzva → {uj}")
 
     # ---------------------------------------------------------- belépések
     async def _belepeseket_keres(self) -> bool:
@@ -442,6 +453,8 @@ class Motor:
             self._nap = ma
             self._napi_realizalt = 0.0
             self._nap_leallt = False
+            self._napi_csucs = 0.0
+            self._profit_vedelem_kilepett = False
 
     def _napi_ellenoriz(self) -> None:
         """A napi veszteséglimit / profitcél elérésekor leállítja a mai belépést.
@@ -460,6 +473,43 @@ class Motor:
             self._nap_leallt = True
         if self.params.napi_cel_usd > 0 and self._napi_realizalt >= self.params.napi_cel_usd:
             self._nap_leallt = True
+
+    async def _profit_vedelem(self) -> None:
+        """Napi profit-védő: a nap eredménye követi a csúcsot; ha a csúcs egy
+        hányada alá esik, ZÁRJUK az összes pozíciót és leállítjuk a napot."""
+        if not self.params.profit_vedelem or self._profit_vedelem_kilepett:
+            return
+        try:
+            napi_pl = self.broker.szamla().napi_pl
+        except Exception:
+            return
+        self._napi_csucs = max(self._napi_csucs, napi_pl)
+        ki, kuszob = strat.profit_vedelem_stop(
+            napi_pl, self._napi_csucs, self.params.profit_aktivalas_usd,
+            self.params.profit_megtart_pct)
+        if not ki:
+            return
+        folytat = getattr(self.params, "profit_folytatas", False)
+        allapot_uz = "pozíciók zárása (a nap folytatódik)" if folytat else "kiszállás + leállás"
+        await self._naplo("warn", f"🛡️ Profit-védő: csúcs +${self._napi_csucs:.0f}, "
+                                  f"küszöb ${kuszob:.0f}, most +${napi_pl:.0f} — {allapot_uz}")
+        for p in list(self._poz_biztos()):
+            ok, uz = self.broker.zar(p.symbol, ok="profit-védő kiszállás")
+            if ok:
+                self._belepes_ido.pop(p.symbol, None)
+                if isinstance(self.broker, MockBroker) and self.broker._zarasok:
+                    z = self.broker._zarasok[-1]
+                    store.ugylet(z.symbol, z.qty, z.belepes_ar, z.kilepes_ar, z.pl, z.ok)
+                    self._napi_realizalt += z.pl
+                    await hub.kozzetesz("ügylet", self._ugylet_modell(z))
+        if folytat:
+            # FOLYTATÁS: csúcs újraélesítés a mostani szintre, a nap MEGY tovább (churn ellen)
+            self._napi_csucs = napi_pl
+            notif.napi_limit(f"Profit-védő zárás (+${napi_pl:.0f}) — a kereskedés folytatódik.")
+        else:
+            self._profit_vedelem_kilepett = True
+            self._nap_leallt = True                # ma nincs több belépés
+            notif.napi_limit(f"Profit-védő kiszállás — napi csúcs +${self._napi_csucs:.0f} alá esett.")
 
     def _aktiv_watchlist(self) -> list[str]:
         """A figyelt lista az eszközosztály-választás szerint szűrve.
@@ -486,9 +536,39 @@ class Motor:
         hatra = (zaras - ny).total_seconds() / 60.0
         if not (0 < hatra <= self.params.eod_perc_zaras_elott):
             return
+        held = 0
         for p in self._poz_biztos():
             if p.is_crypto:
                 continue
+            # OVERNIGHT (swing): az erős nyerőt (max_db-ig) bent hagyjuk — opcionális, gap-kockázat!
+            if getattr(self.params, "overnight_tartas", False) and held < getattr(self.params, "overnight_max_db", 1):
+                entry_atr = abs(p.belepes_ar - getattr(self.broker, "_stopok", {}).get(p.symbol, p.belepes_ar)) \
+                    / max(self.params.sl_atr, 0.1) or (p.belepes_ar * 0.01)
+                R1 = self.params.sl_atr * entry_atr * abs(p.qty)
+                nyereseg = (p.jelenlegi_ar - p.belepes_ar) * p.qty
+                nyereseg_r = (nyereseg / R1) if R1 > 0 else 0.0
+                tartott = 0
+                bi = self._belepes_ido.get(p.symbol)
+                if bi is not None:
+                    try:
+                        tartott = (datetime.now(timezone.utc).date() - bi.date()).days
+                    except Exception:
+                        tartott = 0
+                earn = False
+                try:
+                    earn = strat.blackout_aktiv(datetime.now(timezone.utc),
+                                                self._earnings_datumok(p.symbol),
+                                                getattr(self.params, "overnight_earnings_ora", 48))[0]
+                except Exception:
+                    earn = False
+                tart, indok = strat.tarthato_overnight(
+                    nyereseg_r, earn, tartott,
+                    min_nyereseg_r=getattr(self.params, "overnight_min_r", 1.0),
+                    max_napok=getattr(self.params, "overnight_max_napok", 3))
+                if tart:
+                    held += 1
+                    await self._naplo("info", f"🌙 {p.symbol} overnight TARTVA — {indok}")
+                    continue
             ok, uz = self.broker.zar(p.symbol, ok="napvégi zárás")
             if ok:
                 self._belepes_ido.pop(p.symbol, None)

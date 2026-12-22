@@ -1,134 +1,99 @@
 # Alpaca Kereskedő Bot
 
-Kvantitatív + LLM-alapú kereskedési platform Alpaca papírszámlához. A rendszer
-**két döntési ágat futtat párhuzamosan** és mindkettőt naplózza, hogy mérhető legyen,
-melyik hoz jobb döntéseket:
+Napon belüli (intraday), szabályalapú trendkövető kereskedő bot amerikai részvényekre
+és ETF-ekre, [Alpaca](https://alpaca.markets) papír-számlához. Python, Streamlit-felület,
+fejléc nélküli (headless) futtató, opcionális helyi LLM-vétó.
 
-- **A ág** — backtestelt, pontozó (konfluencia) szabályrendszer, az LLM vétójogával
-- **B ág** — tiszta LLM-döntés (három ügynök láncolata)
+> **English summary.** Rule-based intraday trend-following bot for US stocks/ETFs on an
+> Alpaca *paper* account. 15-minute bars, MACD trigger confirmed by hard gates (ADX, ATR
+> percentile, volume) and three directional votes (SMA50, SMA200, RSI), ATR-based
+> bracket orders, breakeven + chandelier trailing, end-of-day flat. Includes a Streamlit
+> app, a headless runner, a watchdog, backtests and 830+ tests. Code comments and docs
+> are in Hungarian. **Not investment advice — educational/research use only.**
 
-> ⚠️ **Ez nem befektetési tanács.** A kód papírkereskedésre készült. Éles tőke előtt
-> hosszabb papír-forward teszt és walk-forward validáció erősen ajánlott.
-> A múltbeli teljesítmény nem garancia a jövőre.
+> ⚠️ **Nem befektetési tanács.** A kód papír-számlára készült, oktatási és kutatási
+> céllal. A tőzsdei kereskedés a tőke elvesztéséhez vezethet. A múltbeli (főleg a
+> szimulált) teljesítmény nem garancia a jövőre. Használat saját felelősségre.
 
 ---
 
-## 1. Telepítés
+## Hogyan működik (röviden)
+
+```
+termékkör → jelöltszűrő → szabály-jel → irány 3/3 → AI-vétó → kiosztás → végrehajtás → kilépés
+```
+
+| Lépés | Szabály |
+|---|---|
+| **Jelöltszűrő** | forgalom ≥ $20M / gyertya, ár ≥ $5, ATR az ár 0,45–4%-a |
+| **Trigger** | MACD-kereszt a lezárt 15 perces gyertyán |
+| **Kemény kapuk** | ADX, ATR-percentilis, relatív forgalom |
+| **Irány** | SMA50, SMA200, RSI — mindhárom egyirányú (3/3) |
+| **Idő** | új belépés csak NY 10:00–14:00 között; gyorsjelentés körül tiltás (az alaptermék tiltását a tőkeáttételes ETF-ek is öröklik); adathiánynál tilt (fail-closed) |
+| **AI-vétó** | opcionális helyi LLM (LM Studio); ellentétes irányú válasz blokkol |
+| **Kiosztás** | pontszám-rangsor, max. 3 egyidejű pozíció, korreláció-őr (azonos alaptermék, \|ρ\| ≥ 0,97) |
+| **Végrehajtás** | limit a középáron, GTC bracket; spread ≤ 10% ATR, elmozdulás ≤ 50% ATR; 90 mp alatt nem teljesült belépő törölve |
+| **Kockázat** | 1% célkockázat, 25% kitettségi plafon; stop 2×ATR, cél 4×ATR (2R) |
+| **Kilépés** | breakeven +1R-nél, chandelier trailing 3×ATR, profit-védő, napvégi zárás 25 perccel zárás előtt |
+
+Részletek: [`STRATEGIA.md`](STRATEGIA.md) · üzemeltetés: [`RUNBOOK.md`](RUNBOOK.md).
+
+---
+
+## Telepítés
 
 ```bash
 python -m venv venv
-venv\Scripts\activate            # Windows
+venv\Scripts\activate          # Windows  (Linux/macOS: source venv/bin/activate)
 pip install -r requirements.txt
+copy .env.example .env         # Linux/macOS: cp .env.example .env
 ```
 
-> **Fontos:** a projekt `venv`-jében eredetileg nem volt telepítve a `streamlit`,
-> `plotly` és `streamlit-autorefresh`. A `requirements.txt` ezt orvosolja.
+A `.env`-be írd be az Alpaca **papír**-számla kulcsait. A többi kulcs opcionális
+(FRED, Finnhub, Telegram, SMTP) — nélkülük a bot fut, csak az adott kiegészítő funkció alszik.
+A `.env` a `.gitignore`-ban van, soha ne kerüljön verziókezelésbe.
 
-### API-kulcsok
-
-Hozz létre egy `.env` fájlt a projekt gyökerében:
-
-```ini
-# Kötelező — Alpaca papírszámla (https://alpaca.markets)
-ALPACA_API_KEY=...
-ALPACA_SECRET_KEY=...
-
-# Opcionális — ingyenes külső adatforrások (nélkülük is fut a bot)
-FRED_API_KEY=            # https://fredaccount.stlouisfed.org/apikeys
-FINNHUB_API_KEY=         # https://finnhub.io/register
-
-# Kockázatkezelési alapértékek
-MAX_POSITION_PCT=10
-STOP_LOSS_PCT=2
-TAKE_PROFIT_PCT=4
-```
-
-A `.env` és a `logs/` a `.gitignore`-ban van — kulcs sosem kerül verziókezelésbe.
-
-### LLM (B ág)
-
-A B ág egy helyi [LM Studio](https://lmstudio.ai) szerverre csatlakozik
-(`http://localhost:1234/v1`). Ha nem fut, az A ág és a backtest ettől függetlenül működik.
-
----
-
-## 2. Használat
+## Használat
 
 | Parancs | Mit csinál |
 |---|---|
-| `streamlit run app.py` | A kereskedő alkalmazás (elemzés, A/B döntés, végrehajtás) |
-| `streamlit run dashboard.py --server.port 8502` | Monitor-felület a futásokhoz |
-| `python backtest.py --symbol QQQ --days 365` | Stratégia backtestelése |
+| `streamlit run app.py` | Kereskedő felület (elemzés, döntés, végrehajtás) |
+| `python runner.py --symbols QQQ SPY IWM` | Headless futtató — `--live` nélkül csak jelez (dry-run) |
+| `python felugyelo.py` | Felügyelő: riaszt, ha a bot áll, de pozíció van nyitva |
+| `streamlit run dashboard.py --server.port 8502` | Monitor (equity, döntések, hibák) |
+| `streamlit run simulator.py --server.port 8503` | Múltbeli visszajátszás |
+| `python backtest.py --symbol QQQ --days 365` | Backtest |
 | `python walkforward.py --symbol QQQ --days 720` | Túlillesztés-ellenőrzés |
-| `python compare.py --simulate` | Az A/B kísérlet kiértékelése |
-| `streamlit run simulator.py --server.port 8503` | **Szimulátor** — múltbeli visszajátszás élethűen |
-| `python runner.py --symbols QQQ SPY` | **Headless futtató** (böngésző nélkül; `--live` nélkül dry-run) |
-| `python attribution.py` | **Szabály-attribúció** — melyik szavazat ér valamit |
-| `python run_tests.py` | Teszt-készlet (pytest nélkül is fut) |
+| `python -m pytest tests` | Tesztek |
 
-### Ajánlott munkafolyamat
+Windows-ütemezés (hétköznap automatikus indítás): `utemezes_beallitas.bat`, lásd a RUNBOOK-ot.
 
-1. **Backtest** — `python backtest.py --symbol QQQ --days 365 --min-score 4`
-   Próbáld több küszöbbel (3–6), nézd a Sharpe-t és a max visszaesést.
-2. **Walk-forward** — `python walkforward.py --symbol QQQ --days 720`
-   Ha az OOS eredmény negatív vagy sokkal gyengébb az IS-nél: **túlillesztés**, ne kereskedj vele.
-3. **Papír-szimuláció** — indítsd az `app.py`-t piaci órákban, hagyd gyűlni a naplót.
-4. **Kiértékelés** — `python compare.py --simulate`, legalább 30 trade után.
-
----
-
-## 3. Architektúra
+## Felépítés
 
 ```
-strategy.py       A kereskedési logika EGYETLEN forrása (indikátorok, pontozás,
-                  trailing stop, session-ablak, blackout, tőke-kalkulátor).
-                  Ezt használja a backtest ÉS az élő app — amit mérsz, az fut.
-backtest.py       Esemény-alapú backtest motor + mérőszámok
-walkforward.py    Gördülő tanító/teszt validáció (túlillesztés-ellenőrzés)
-compare.py        Az A/B naplók kiértékelése, R-alapú összehasonlítás
-app.py            Streamlit kereskedő felület (A/B döntés + végrehajtás)
-dashboard.py      Streamlit monitor (equity, döntések, LLM-napló, hibák)
-data_sources.py   FRED makró-rezsim, Finnhub naptár és szentiment
-broker_info.py    Eszköz-ellenőrzés (shortolható?), kereskedési naptár, screener
-trade_stream.py   WebSocket trade_updates — valós idejű kitöltés-értesítés
-notifications.py  Telegram / e-mail értesítések
-connection.py     LM Studio kapcsolat az ügynökökhöz
-trade_logger.py   Teljes naplózás CSV-be
-position_state.py Nyitott pozíciók állapota (belépési ATR, szélsőérték)
-config.py         Kulcsok és beállítások, assets.py: kereskedhető eszközök
-tests/            Teszt-készlet (94 teszt)
+strategy.py        A kereskedési logika egyetlen forrása (indikátorok, pontozás,
+                   belépési ablak, blackout, trailing) — élő futás és backtest közös
+pipeline.py        Kanonikus döntési lánc (jel → irány → vétó)
+jeloltek.py        Jelöltszűrő (forgalom, ár, ATR-sáv)
+execution.py       Megbízás-kezelés (limit, bracket, drift- és spread-szűrő)
+assets.py          Termékkör, alaptermék- és inverz-térkép
+data_sources.py    FRED makró-rezsim, Finnhub gyorsjelentés-naptár (fail-closed)
+app.py / runner.py Streamlit-felület / headless futtató
+felugyelo.py       Watchdog · eles_zar.py: egypéldányos éles zár
+trade_stream.py    Valós idejű kitöltés-értesítés (WebSocket) + REST-egyeztetés
+trade_logger.py    Naplózás CSV-be (logs/ — nincs verziókezelve)
+backtest*.py       Visszamérések · walkforward.py: validáció
+tests/             830+ teszt (hálózat és API-kulcs nélkül futnak)
+kereskedo_v2/      Kísérleti FastAPI + frontend változat (külön projekt)
 ```
 
-### A belépési szabály (A ág)
+## Fontos tudnivalók
 
-**Trigger:** MACD-kereszteződés. Utána 6 szabály szavaz, és a belépéshez a pontszámnak
-el kell érnie a küszöböt (alapból 4/6):
+- **Adat:** ingyenes Alpaca csomagon valós időben csak IEX-adat jön (a forgalom kis része);
+  ez a spread- és drift-szűrők kalibrálását befolyásolja.
+- **PDT-szabály:** $25 000 alatti éles számlán 5 naponként csak 3 daytrade engedélyezett.
+- **Biztonság:** a kulcsok csak a helyi `.env`-ben vannak; a kódban nincs beégetett titok.
 
-1. Trend (ár az SMA50 jó oldalán) · 2. Nagy idősík (SMA200) · 3. ADX > 20 (van trend)
-4. RSI-szűrő (nem túlvett/túladott) · 5. Volumen az átlag felett · 6. Egészséges volatilitás-rezsim
+## Licenc
 
-### Kockázatkezelés
-
-- **Pozícióméret:** a tőke fix %-át kockáztatjuk a stop-távolságig (ATR-alapú)
-- **Kilépés:** ATR-alapú stop + cél, **chandelier trailing stop**, **breakeven +1R-nél**
-- **Napi limitek:** profitcél és max veszteség — elérve aznap nincs új belépés
-- **Kemény kapuk:** piac zárva · PDT-limit · meglévő pozíció · pozíció-limit ·
-  session-ablak (NY 10:00–15:30) · esemény-blackout · pánik rezsim (magas VIX)
-
----
-
-## 4. Amit tudni érdemes
-
-**Adatkorlát.** Az ingyenes Alpaca csomag valós időben csak az IEX adatait adja
-(a forgalom ~2%-a), a teljes SIP-adat 15 perces késéssel jön. Ezért ingyenes
-csomagon **az 1 órás idősík ajánlott**, nem a 15 perces.
-
-**Tőkeigény.** A napi profitcélhoz szükséges tőkét az oldalsáv kalkulátora becsli.
-A **PDT-szabály** miatt 25 000 USD alatt 5 kereskedési naponként csak 3 daytrade
-fér bele — napi kereskedéshez gyakorlatilag minimum $25 000 kell.
-
-**A backtest nem jóslat.** Reális slippage-dzsel számol, de a jövő nem a múlt.
-Egy jó backtest szükséges, de nem elégséges feltétel.
-
-**Naplók.** Minden futás a `logs/` mappába kerül: `trades_A.csv`, `trades_B.csv`
-(döntések + indikátor-pillanatkép + pontszám), `llm_valaszok.csv`, `equity.csv`, `hibak.csv`.
+[MIT](LICENSE) — a licenc pénzügyi felelősségkizárást is tartalmaz.

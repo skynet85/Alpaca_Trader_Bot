@@ -236,7 +236,7 @@ class AlpacaBroker(Broker):
                         time_in_force=TimeInForce.GTC, stop_price=m.stop_ar))
             else:
                 kozos = dict(symbol=m.symbol, qty=abs(m.qty), side=oldal,
-                             time_in_force=TimeInForce.DAY, order_class=OrderClass.BRACKET,
+                             time_in_force=TimeInForce.GTC, order_class=OrderClass.BRACKET,   # GTC: a stop éjszaka is éljen (2026-08-26, TSLA)
                              take_profit=TakeProfitRequest(limit_price=m.cel_ar) if m.cel_ar else None,
                              stop_loss=StopLossRequest(stop_price=m.stop_ar) if m.stop_ar else None)
                 req = (LimitOrderRequest(limit_price=m.limit_ar, **kozos) if m.limit_ar
@@ -264,7 +264,9 @@ class AlpacaBroker(Broker):
         import core.orders as ordr
         poz = next((p for p in self.poziciok() if p.symbol == symbol), None)
         if poz is None:
-            return False, "nincs pozíció"
+            # NEM védtelenség: nincs mit védeni. (Az app.py-val azonos szemantika —
+            # ott a NEM_VEDTELEN_ELOTAG jelöli ugyanezt.)
+            return False, "[NEM-VÉDTELEN] nincs pozíció — nincs teendő"
         ok, indok = ordr.stop_ellenorzes(poz.qty, poz.jelenlegi_ar, stop_ar)
         if not ok:
             return False, indok

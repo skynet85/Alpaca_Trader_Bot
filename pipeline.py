@@ -20,7 +20,8 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
-from strategy import atr_bracket, pozicio_meret, score_entry, veto_dontes
+from strategy import (atr_bracket, pozicio_meret, score_entry, score_entry_iranyos,
+                      score_entry_auto, veto_dontes)
 import crypto as cr
 
 
@@ -45,6 +46,25 @@ class Parameterek:
     # long-only; eső piacon strukturálisan veszít. A visszamérésben ez a fő
     # veszteségforrás volt — ezért alapból bekapcsolva.
     kripto_trend_szuro: bool = True
+    # KONFLUENCIA-MÓD (opcionális, alap a bevált "6/6"):
+    #   "6/6"     — a klasszikus score_entry: mind a 6 jel szavaz, belépés min_score-nál.
+    #   "kapu_2_3"— score_entry_iranyos: az irány NÉLKÜLI jelek (ADX, volatilitás,
+    #               volumen) KEMÉNY KAPUK, és csak az irányos jelek (SMA50/200, RSI)
+    #               szavaznak; belépés, ha az irányos pont >= irany_kuszob (alap 2/3).
+    #   "auto"    — REZSIM-VÁLTÓ: erős trendben (ADX >= rezsim_adx_kuszob) a lazább
+    #               kapu+irányos, oldalazásban a szigorú 6/6. A walk-forward tanulsága:
+    #               a lazítás csak trendben segített, oldalazásban a szigor véd.
+    # A walk-forward szerint a kapu_2_3 többet köt és idén jobb volt, DE nagyobb szórású
+    # (oldalazásban rosszabb) — ezért NEM alap; opcióként, tudatosan kapcsolható (pl. paper).
+    # ÉLES ALAPÉRTELMEZÉS 2026-08-18-tól: "kapu_2_3" (tudatos döntés).
+    # A visszamérésben ez +6,30% volt a 6/6 +1,15%-ával szemben (PF 1,34 vs 1,09),
+    # és 4-ből 3 walk-forward szakaszban verte a 6/6-ot. CSERÉBE nagyobb a szórás:
+    # gyenge/oldalazó piacon többet bukott. Ezt tudatosan vállaljuk.
+    konfluencia_mod: str = "kapu_2_3"
+    # 2026-11-07-től 3: a teljes futási történetben a 2/3-as jelek voltak a leggyengébbek
+    # (valós kötések −0,20R, mindkét félévben negatív). kapu + 3/3 == 6/6 (lásd a tesztet).
+    irany_kuszob: int = 3                  # a "kapu_2_3"/"auto" trend-ágban: az irányos küszöb (1..3)
+    rezsim_adx_kuszob: float = 25.0        # csak "auto": e ADX felett "erős trend" (lazább modell)
 
 
 @dataclass
@@ -122,9 +142,19 @@ def szabaly_jel(df, symbol, p: Parameterek, most=None):
         return Jel(symbol=symbol, ok="indikátor még nem érvényes (bemelegítés)",
                    elo_ar=elo_ar, is_crypto=is_cr)
 
-    # KRIPTÓ: nincs short -> a szabály ELADÁS jelzését el sem engedjük
-    dontes, pont, max_pont, reszletek = score_entry(
-        prev, latest, allow_short=(p.allow_short and not is_cr), min_score=p.min_score)
+    # KONFLUENCIA-MÓD: a bevált 6/6 (score_entry), a kapu+irányos, vagy a rezsim-váltó auto.
+    # KRIPTÓ: nincs short -> a szabály ELADÁS jelzését el sem engedjük.
+    _short = p.allow_short and not is_cr
+    if p.konfluencia_mod == "kapu_2_3":
+        dontes, pont, max_pont, reszletek = score_entry_iranyos(
+            prev, latest, allow_short=_short, min_score=p.irany_kuszob)
+    elif p.konfluencia_mod == "auto":
+        dontes, pont, max_pont, reszletek = score_entry_auto(
+            prev, latest, allow_short=_short, min_score=p.irany_kuszob,
+            rezsim_adx_kuszob=p.rezsim_adx_kuszob, strict_min_score=p.min_score)
+    else:
+        dontes, pont, max_pont, reszletek = score_entry(
+            prev, latest, allow_short=_short, min_score=p.min_score)
 
     # KRIPTÓ TREND-SZŰRŐ: kriptót csak emelkedő SMA200 felett veszünk. Ha az ár
     # a 200-as átlag alatt van, vagy a 200-as átlag lefelé tart, az downtrend —

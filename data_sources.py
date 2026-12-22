@@ -21,6 +21,13 @@ TIMEOUT = 10
 # --- Egyszerű memória-cache (kulcs -> (lejarat_ts, adat)) a rate limit védelmére ---
 _cache = {}
 
+# --- UTOLSÓ SIKERES ÉRTÉKEK (a cache TTL-jét TÚLÉLVE) ---
+# MIÉRT: adatkiesés esetén a lejárt cache már nem segít, pedig a tegnapi VIX sokkal
+# jobb becslés, mint a "semleges 1,0" feltételezés. Külső átolvasás hívta fel rá a
+# figyelmet: az adatkiesés és a piaci stressz EGYÜTT JÁR, tehát pont a rossz
+# pillanatban veszítenénk el a féket.
+_utolso_jo = {}
+
 
 def _cache_get(kulcs):
     bejegyzes = _cache.get(kulcs)
@@ -69,7 +76,9 @@ def fred_utolso_ertek(series_id, napok=90):
     for megfigyeles in adat["observations"]:
         if megfigyeles.get("value") not in (".", "", None):
             try:
-                return float(megfigyeles["value"])
+                ertek = float(megfigyeles["value"])
+                _utolso_jo[series_id] = ertek     # megőrizzük a cache TTL-en túl is
+                return ertek
             except ValueError:
                 continue
     return None
@@ -88,8 +97,32 @@ def macro_rezsim():
     dgs2 = fred_utolso_ertek("DGS2")
     hozamgorbe = (dgs10 - dgs2) if (dgs10 is not None and dgs2 is not None) else None
 
+    # ══ FAIL-CLOSED: a KOCKÁZATI ŐR nem nyílhat ki adatkiesésre ══
+    # Korábban vix=None esetén a szorzó 1,0 volt (semleges). Ez visszafelé sült el:
+    # az adatkiesés és a piaci stressz együtt jár, tehát a fék pont akkor engedett
+    # volna el, amikor a legnagyobb szükség lenne rá.
+    # ÚJ SORREND:  friss adat  ->  utolsó ismert érték  ->  felezett szorzó.
+    #
+    # KIVÉTEL: ha nincs FRED kulcs beállítva, az őr TUDATOSAN kikapcsolt — ilyenkor
+    # nem büntetünk, mert nem adatkiesésről, hanem konfigurációs döntésről van szó.
+    friss = vix is not None
+    forras = "friss"
+    if not friss and FRED_API_KEY:
+        vix = _utolso_jo.get("VIXCLS")
+        forras = "utolsó ismert" if vix is not None else "nincs"
+
     if vix is None:
-        rezsim, szorzo = "ISMERETLEN", 1.0
+        if FRED_API_KEY:
+            # kulcs VAN, de adat NINCS -> fail-closed: felezett kockázat
+            return {
+                "vix": None, "hozamgorbe": hozamgorbe, "dgs10": dgs10, "dgs2": dgs2,
+                "rezsim": "ADATHIÁNY (óvatos mód)", "kockazat_szorzo": 0.5,
+                "figyelmeztetes": ("A VIX nem elérhető. Mivel az adatkiesés és a piaci "
+                                   "stressz gyakran együtt jár, a kockázatot FELEZZÜK "
+                                   "(fail-closed), nem futunk teljes mérettel."),
+                "elerheto": False, "friss": False, "forras": "nincs",
+            }
+        rezsim, szorzo = "ISMERETLEN (nincs FRED kulcs)", 1.0
     elif vix < 15:
         rezsim, szorzo = "NYUGODT", 1.0
     elif vix < 25:
@@ -102,21 +135,115 @@ def macro_rezsim():
     figyelmeztetes = ""
     if hozamgorbe is not None and hozamgorbe < 0:
         figyelmeztetes = "Invertált hozamgörbe (10Y-2Y < 0) — történelmileg recessziós jelzés."
+    if not friss and vix is not None:
+        figyelmeztetes = (f"A VIX friss értéke nem jött le — az UTOLSÓ ISMERT ({vix:.1f}) "
+                          f"alapján méretezünk. " + figyelmeztetes).strip()
 
+    # KÉSLELTETÉS (külső átolvasás 6. pontja): a FRED VIXCLS sorozat NAPI ZÁRÓ adat,
+    # tehát jellemzően az ELŐZŐ napi értéket adja. Egy napon belüli VIX-ugrást
+    # (pl. 22 -> 34) ez az őr CSAK MÁSNAP lát meg. Ezt tudatosan vállaljuk, de
+    # jelezzük, hogy ne számoljunk vele úgy, mintha aznapi lenne.
     return {
         "vix": vix, "hozamgorbe": hozamgorbe, "dgs10": dgs10, "dgs2": dgs2,
         "rezsim": rezsim, "kockazat_szorzo": szorzo, "figyelmeztetes": figyelmeztetes,
         "elerheto": vix is not None,
+        "friss": friss, "forras": forras,
+        "kesleltetes": "napi záró adat — jellemzően az előző napi VIX",
     }
 
 
 # ----------------------------------------------------------------------
 # FINNHUB — EARNINGS NAPTÁR (esemény-blackout alapja)
 # ----------------------------------------------------------------------
+def earnings_allapottal(symbol, napok_elore=30, napok_vissza=0):
+    """Earnings-dátumok ÉS az adat megbízhatósága: (datumok, allapot).
+
+    MIÉRT KELL A KÜLÖN ÁLLAPOT (külső átolvasás 5. pontja): az `earnings_datumok`
+    üres listát ad vissza akkor is, ha NINCS esemény, és akkor is, ha az adatot NEM
+    SIKERÜLT lekérni. A hívó ezt nem tudta megkülönböztetni, ezért adathiba esetén a
+    blackout némán kikapcsolt — és a bot vakon beléphetett egy gyorsjelentés elé.
+    Egy earnings-gap átlövi a 2×ATR stopot: a tervezett 1% kockázatból 3-5% is lehet.
+
+    allapot:
+      'ok'          — sikeres lekérés (a lista lehet üres is: tényleg nincs esemény)
+      'nincs_kulcs' — nincs Finnhub kulcs: az őr TUDATOSAN kikapcsolt (nem hiba)
+      'hiba'        — van kulcs, de az adat nem jött le -> a hívó legyen ÓVATOS
+    """
+    if not FINNHUB_API_KEY:
+        return [], "nincs_kulcs"
+    tol = (datetime.now() - timedelta(days=napok_vissza)).strftime("%Y-%m-%d")
+    ig = (datetime.now() + timedelta(days=napok_elore)).strftime("%Y-%m-%d")
+    adat = _get_json(f"{FINNHUB_BASE}/calendar/earnings", {
+        "from": tol, "to": ig, "symbol": symbol, "token": FINNHUB_API_KEY,
+    }, cache_kulcs=f"earn_{symbol}_{tol}_{ig}", ttl=12 * 3600)
+    if adat is None:
+        return [], "hiba"                     # hálózati/limit hiba
+    if "earningsCalendar" not in adat:
+        return [], "hiba"                     # váratlan válaszformátum
+    datumok = []
+    for e in adat["earningsCalendar"]:
+        try:
+            datumok.append(datetime.strptime(e["date"], "%Y-%m-%d"))
+        except (KeyError, ValueError, TypeError):
+            continue
+    return sorted(datumok), "ok"
+
+
+def earnings_blackout_dontes(symbol, ts, ora_elotte=24, ora_utana=12):
+    """FAIL-CLOSED earnings-döntés: (tiltva, indok).
+
+    - sikeres lekérés  -> a dátumok döntenek (a megszokott blackout)
+    - nincs kulcs      -> nem tiltunk (az őr tudatosan kikapcsolt)
+    - lekérési HIBA    -> TILTUNK, mert nem tudjuk, van-e ma gyorsjelentés
+
+    Elv: kontextusnál fail-open, ŐRNÉL fail-closed.
+    """
+    tiltva, indok = _egy_termek_blackout(symbol, ts, ora_elotte, ora_utana)
+    if tiltva:
+        return tiltva, indok
+
+    # ALAPTERMÉK ÖRÖKLÉS (2026-12-17, MUU): a tőkeáttételes / inverz egyedi
+    # részvényes ETF-nek nincs saját gyorsjelentése, de az alaptermékéé ugyanúgy
+    # átlövi a stopját (2× mozgással). A MU tiltva volt, a MUU nem -> −$309.
+    alap = _alaptermek(symbol)
+    if alap:
+        t2, i2 = _egy_termek_blackout(alap, ts, ora_elotte, ora_utana)
+        if t2:
+            return True, f"{i2} — alaptermék: {alap}"
+    return tiltva, indok
+
+
+def _alaptermek(symbol):
+    """Az ETF alapterméke, ha egyedi RÉSZVÉNY (indexre/kriptóra nincs earnings)."""
+    try:
+        from assets import ALAPTERMEK, INDEX_ALAPTERMEKEK
+    except ImportError:
+        return None
+    alap = ALAPTERMEK.get(symbol)
+    if not alap or alap == symbol or "/" in alap or alap in INDEX_ALAPTERMEKEK:
+        return None
+    return alap
+
+
+def _egy_termek_blackout(symbol, ts, ora_elotte, ora_utana):
+    from strategy import blackout_aktiv
+    datumok, allapot = earnings_allapottal(symbol)
+    if allapot == "hiba":
+        return True, ("earnings-adat nem elérhető — óvatosságból nem lépünk be "
+                      "(fail-closed)")
+    if allapot == "nincs_kulcs":
+        return False, ""
+    return blackout_aktiv(ts, datumok, ora_elotte, ora_utana)
+
+
 def earnings_datumok(symbol, napok_elore=30, napok_vissza=0):
     """
     A megadott termék earnings-dátumai datetime listaként.
-    Kulcs/adat hiányában ÜRES lista (a blackout ilyenkor egyszerűen nem aktiválódik).
+    Kulcs/adat hiányában ÜRES lista.
+
+    FIGYELEM: ez a függvény NEM különbözteti meg a "nincs esemény" és az "adat nem
+    érhető el" esetet. Kockázati döntéshez használd az `earnings_blackout_dontes`-t
+    vagy az `earnings_allapottal`-t.
     """
     if not FINNHUB_API_KEY:
         return []

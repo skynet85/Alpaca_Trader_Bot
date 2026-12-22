@@ -159,6 +159,210 @@ def score_entry(prev, row, allow_short=True, min_score=4,
     return dontes, score, MAX_SCORE, reszletek
 
 
+# Az irányos modell max pontszáma (3 irányos szavazat: SMA50, SMA200, RSI)
+MAX_SCORE_IRANYOS = 3
+
+
+def score_entry_iranyos(prev, row, allow_short=True, min_score=3,
+                        rsi_long_max=70, rsi_short_min=30, adx_min=20,
+                        volumen_kapu=True, volatilitas_kapu=True):
+    """ALTERNATÍV pontozó a peer-kritikára ("MACD/SMA átfed; ADX/ATR iránytalan,
+    azt méretezésre/szűrésre kéne, nem szavazásra").
+
+    KÜLÖNBSÉG a score_entry-hez képest: az IRÁNYTALAN jelek (ADX, volatilitás-rezsim,
+    volumen) itt KEMÉNY KAPUK — ha bármelyik bukik, nincs belépés. Csak a IRÁNYOS
+    jelek SZAVAZNAK: SMA50, SMA200, RSI (max 3). Így a "minőség/erő" kapu elválik az
+    "iránytól", és lazább iránykapu (pl. 2/3) mellett is a kapuk tartják a minőséget.
+
+    FONTOS ekvivalencia: 6/6 score_entry == ez a modell min_score=3-mal (mindkettő
+    megköveteli mind a 3 kaput ÉS mind a 3 irányos jelet). A különbség csak akkor
+    jelentkezik, ha az irányos küszöböt lazítod (2/3, 1/3) — akkor TÖBBET kereskedsz,
+    de a kapuk (ADX/vol/volumen) továbbra is szűrnek.
+
+    Visszaad: (dontes, irany_score, MAX_SCORE_IRANYOS, reszletek).
+    """
+    reszletek = []
+
+    # --- TRIGGER: MACD-kereszteződés (ugyanaz, mint score_entry) ---
+    try:
+        bull_cross = prev['macd'] < prev['signal'] and row['macd'] > row['signal']
+        bear_cross = prev['macd'] > prev['signal'] and row['macd'] < row['signal']
+    except (KeyError, TypeError):
+        return "KIVÁRÁS", 0, MAX_SCORE_IRANYOS, ["hiányzó adat"]
+
+    if not bull_cross and not (bear_cross and allow_short):
+        return "KIVÁRÁS", 0, MAX_SCORE_IRANYOS, ["nincs MACD-kereszteződés"]
+
+    irany = "VÉTEL" if bull_cross else "ELADÁS"
+    price = row['close']
+
+    # --- KEMÉNY KAPUK (iránytalan jelek): bármelyik bukása -> KIVÁRÁS ---
+    # 1. ADX trenderő
+    adx = row['adx']
+    if not (pd.notna(adx) and adx > adx_min):
+        return "KIVÁRÁS", 0, MAX_SCORE_IRANYOS, reszletek + [f"- KAPU: ADX <= {adx_min} (nincs trend)"]
+    reszletek.append(f"+ KAPU: ADX > {adx_min}")
+
+    # 2. Volatilitás-rezsim
+    if volatilitas_kapu:
+        ap = row.get('atr_pct') if hasattr(row, 'get') else row['atr_pct']
+        if not (pd.notna(ap) and ATR_PCT_MIN <= ap <= ATR_PCT_MAX):
+            return "KIVÁRÁS", 0, MAX_SCORE_IRANYOS, reszletek + ["- KAPU: volatilitás a sávon kívül"]
+        reszletek.append("+ KAPU: volatilitás egészséges")
+
+    # 3. Volumen-megerősítés
+    if volumen_kapu:
+        if not (pd.notna(row['volume']) and pd.notna(row['vol_sma20']) and row['volume'] > row['vol_sma20']):
+            return "KIVÁRÁS", 0, MAX_SCORE_IRANYOS, reszletek + ["- KAPU: volumen átlag alatt"]
+        reszletek.append("+ KAPU: volumen átlag felett")
+
+    # ATR nélkül nincs értelmezhető stop → kivárás
+    if pd.isna(row['atr']) or row['atr'] <= 0:
+        return "KIVÁRÁS", 0, MAX_SCORE_IRANYOS, reszletek + ["- nincs érvényes ATR"]
+
+    # --- IRÁNYOS SZAVAZATOK (max 3): SMA50, SMA200, RSI ---
+    score = 0
+
+    def szavazat(feltetel, nev):
+        nonlocal score
+        if pd.notna(feltetel) and bool(feltetel):
+            score += 1
+            reszletek.append(f"+ {nev}")
+        else:
+            reszletek.append(f"- {nev}")
+
+    if irany == "VÉTEL":
+        szavazat(price > row['sma50'], "Trend (ár > SMA50)")
+        szavazat(price > row['sma200'], "Nagy idősík (ár > SMA200)")
+        szavazat(row['rsi'] < rsi_long_max, f"RSI < {rsi_long_max} (nem túlvett)")
+    else:
+        szavazat(price < row['sma50'], "Trend (ár < SMA50)")
+        szavazat(price < row['sma200'], "Nagy idősík (ár < SMA200)")
+        szavazat(row['rsi'] > rsi_short_min, f"RSI > {rsi_short_min} (nem túladott)")
+
+    dontes = irany if score >= min_score else "KIVÁRÁS"
+    return dontes, score, MAX_SCORE_IRANYOS, reszletek
+
+
+def macd_parameterezve(df, gyors=12, lassu=26, jel=9):
+    """MACD újraszámolása TETSZŐLEGES paraméterekkel, a meglévő oszlopok mellé.
+
+    MIÉRT: az add_indicators a klasszikus 12/26/9-et számolja. A "késleltetett a
+    rendszer" kritika méréséhez gyorsabb paraméterezés is kell (pl. 6/13/5), amit
+    így nem kell az egész indikátor-készlettel újraszámolni.
+    Visszaad: (macd_sorozat, jel_sorozat) — pandas Series-ek.
+    """
+    e_gyors = df["close"].ewm(span=gyors, adjust=False).mean()
+    e_lassu = df["close"].ewm(span=lassu, adjust=False).mean()
+    m = e_gyors - e_lassu
+    return m, m.ewm(span=jel, adjust=False).mean()
+
+
+def score_entry_gyors(prev, row, allow_short=True, min_score=6,
+                      rsi_long_max=70, rsi_short_min=30, adx_min=20,
+                      trigger="kereszt", macd_oszlop="macd", jel_oszlop="signal"):
+    """A 6/6 pontozó GYORSABB TRIGGERREL — a "lagging indikátor" kritika mérésére.
+
+    A szavazatok VÁLTOZATLANOK; kizárólag a belépés IDŐZÍTÉSE (a trigger) más:
+
+      trigger="kereszt"    — a jelenlegi: a MACD ténylegesen átmetszi a jelvonalat.
+                             Megbízhatóbb, de a mozgás egy része már lement.
+      trigger="hiszto"     — a MACD-hisztogram (macd − jel) FORDULÁSA: a különbség
+                             még negatív, de már NŐ (long). Ez ELŐBB jelez, mint a
+                             tényleges kereszteződés — cserébe több téves jelzés.
+
+    A `macd_oszlop`/`jel_oszlop` paraméterrel más (gyorsabb) MACD-paraméterezés is
+    beköthető, ha a DataFrame-be előre kiszámoltuk (lásd macd_parameterezve).
+
+    ŐSZINTÉN: a korábbi belépés NEM ingyenes. Hamarabb szállsz be, de gyakrabban
+    olyan fordulatra, ami nem valósul meg. Hogy megéri-e, azt CSAK a visszamérés
+    (és walk-forward) döntheti el — ezért készült ez a függvény.
+    """
+    reszletek = []
+    try:
+        pm, pj = prev[macd_oszlop], prev[jel_oszlop]
+        rm, rj = row[macd_oszlop], row[jel_oszlop]
+    except (KeyError, TypeError):
+        return "KIVÁRÁS", 0, MAX_SCORE, ["hiányzó adat"]
+
+    if pd.isna(pm) or pd.isna(pj) or pd.isna(rm) or pd.isna(rj):
+        return "KIVÁRÁS", 0, MAX_SCORE, ["hiányzó adat"]
+
+    if trigger == "hiszto":
+        # a hisztogram fordulása: még a rossz oldalon van, de már a jó irányba tart
+        h_elozo, h_most = pm - pj, rm - rj
+        bull = h_most > h_elozo and h_most < 0
+        bear = h_most < h_elozo and h_most > 0
+    else:
+        bull = pm < pj and rm > rj
+        bear = pm > pj and rm < rj
+
+    if not bull and not (bear and allow_short):
+        return "KIVÁRÁS", 0, MAX_SCORE, [f"nincs jel ({trigger})"]
+
+    irany = "VÉTEL" if bull else "ELADÁS"
+    price = row["close"]
+    score = 0
+
+    def szavazat(feltetel, nev):
+        nonlocal score
+        if pd.notna(feltetel) and bool(feltetel):
+            score += 1
+            reszletek.append(f"+ {nev}")
+        else:
+            reszletek.append(f"- {nev}")
+
+    if irany == "VÉTEL":
+        szavazat(price > row["sma50"], "Trend (ár > SMA50)")
+        szavazat(price > row["sma200"], "Nagy idősík (ár > SMA200)")
+        szavazat(row["rsi"] < rsi_long_max, f"RSI < {rsi_long_max}")
+    else:
+        szavazat(price < row["sma50"], "Trend (ár < SMA50)")
+        szavazat(price < row["sma200"], "Nagy idősík (ár < SMA200)")
+        szavazat(row["rsi"] > rsi_short_min, f"RSI > {rsi_short_min}")
+    szavazat(row["adx"] > adx_min, f"ADX > {adx_min}")
+    szavazat(row["volume"] > row["vol_sma20"], "Volumen átlag felett")
+    ap = row.get("atr_pct") if hasattr(row, "get") else row["atr_pct"]
+    szavazat(pd.notna(ap) and ATR_PCT_MIN <= ap <= ATR_PCT_MAX, "Volatilitás sávban")
+
+    if pd.isna(row["atr"]) or row["atr"] <= 0:
+        return "KIVÁRÁS", score, MAX_SCORE, reszletek + ["- nincs érvényes ATR"]
+
+    return (irany if score >= min_score else "KIVÁRÁS"), score, MAX_SCORE, reszletek
+
+
+def score_entry_auto(prev, row, allow_short=True, min_score=2,
+                     rezsim_adx_kuszob=25.0, strict_min_score=6,
+                     rsi_long_max=70, rsi_short_min=30, adx_min=20):
+    """REZSIM-VÁLTÓ pontozó — a walk-forward tanulságára.
+
+    A "kapu + 2/3 irány" modell ERŐS TRENDBEN volt jobb, OLDALAZÁSBAN rosszabb (több
+    kötés, nagyobb szórás). Ez a scorer JELENKÉNT dönt a rezsimről az ADX-ből (trenderő,
+    iránytalan — pont erre való):
+      - ERŐS TREND (ADX >= rezsim_adx_kuszob):  a lazább KAPU+irányos modell (elég min_score/3),
+      - OLDALAZÁS  (ADX <  rezsim_adx_kuszob):  a szigorú 6/6 (score_entry, strict_min_score).
+
+    Így a lazítás CSAK ott kap teret, ahol a teszt szerint segít; gyenge trendben a
+    bizonyítottan jobb szigor véd. Determinisztikus: nincs jövőbe-látás, csak a
+    jel-gyertya ADX-e dönt.
+
+    Visszaad: (dontes, score, max_score, reszletek) — a választott modell alakjában
+    (a max_score 3 vagy 6, a rezsimtől függően; a fogyasztók ezt kezelik).
+    """
+    adx = row.get('adx') if hasattr(row, 'get') else row['adx']
+    eros_trend = pd.notna(adx) and adx >= rezsim_adx_kuszob
+    if eros_trend:
+        d, sc, mx, r = score_entry_iranyos(
+            prev, row, allow_short=allow_short, min_score=min_score,
+            rsi_long_max=rsi_long_max, rsi_short_min=rsi_short_min, adx_min=adx_min)
+        return d, sc, mx, [f"[REZSIM: erős trend, ADX={adx:.0f}>={rezsim_adx_kuszob:.0f} -> kapu+{min_score}/3]"] + list(r)
+    d, sc, mx, r = score_entry(
+        prev, row, allow_short=allow_short, min_score=strict_min_score,
+        rsi_long_max=rsi_long_max, rsi_short_min=rsi_short_min, adx_min=adx_min)
+    adx_txt = f"{adx:.0f}" if pd.notna(adx) else "n/a"
+    return d, sc, mx, [f"[REZSIM: oldalazás, ADX={adx_txt}<{rezsim_adx_kuszob:.0f} -> szigorú 6/6]"] + list(r)
+
+
 # ----------------------------------------------------------------------
 # POZÍCIÓMÉRET ÉS BRACKET SZINTEK (változatlan logika)
 # ----------------------------------------------------------------------
@@ -236,11 +440,23 @@ def risk_based_qty(cash, price, atr, risk_pct=1.0, sl_atr=2.0):
 # ----------------------------------------------------------------------
 # DAYTRADE-SZABÁLYOK
 # ----------------------------------------------------------------------
-def session_ok(ts, kezdes=dtime(10, 0), zaras=dtime(15, 30), crypto=False):
+# BELÉPÉSI ABLAK (NY idő). Az ablak csak az ÚJ belépéseket korlátozza — a nyitott
+# pozíciók kezelése (stop, trailing, profit-védő, napvégi zárás 15:35) változatlan.
+# 2026-12-19: az utolsó belépés 15:30-ról 14:00-ra került. Indok (182 kötés, 265 jel):
+#   - a 14:00 ET utáni valós kötések: 22 db, átlag −0,21R, −$1 578;
+#   - szimulációban a szűrő +0,03R/kötés (bootstrap CI +0,007…+0,053), mindkét
+#     félévben azonos irányban; 8 tesztelt szűrő Holm-korrekciója után NEM szignifikáns.
+#   Alacsony költségű változtatás (a jelek ~9%-a esik ki) — tovább mérjük.
+BELEPES_KEZDES = dtime(10, 0)
+UTOLSO_BELEPES = dtime(14, 0)
+
+
+def session_ok(ts, kezdes=BELEPES_KEZDES, zaras=UTOLSO_BELEPES, crypto=False):
     """
     Kereskedési idő-szűrő (kemény szabály, nem szavazat):
-    csak New York-i idő szerint hétköznap, 10:00–15:30 között engedélyez belépést.
-    A nyitás utáni első és zárás előtti utolsó fél óra kimarad (zaj, széles spread).
+    csak New York-i idő szerint hétköznap, 10:00–14:00 között engedélyez belépést.
+    A nyitás utáni első fél óra (zaj, széles spread) és a délutáni szakasz kimarad
+    (a 14:00 utáni belépések az adatok alapján gyengébbek — lásd fent).
     Naiv (időzóna nélküli) időbélyeget UTC-nek tekint (az Alpaca UTC-t ad).
 
     KRIPTÓ: 24/7 kereskedés, nincs idő-ablak -> mindig True.
@@ -331,20 +547,114 @@ def blackout_aktiv(ts, esemeny_datumok, ora_elotte=24, ora_utana=12):
     return False, ""
 
 
-def korrelacios_konfliktus(symbol, foglalt_symbolok, csoportok, max_egy_csoportbol=1):
+# Hozam-korreláció küszöbe (|ρ|), afelett két termék "gyakorlatilag ugyanaz".
+# KALIBRÁLÁS (2026-10-05..30, 15 perces hozamok, döntési napló):
+#   QQQ/TQQQ +0,999 · SPY/VOO +0,998 · SOXL/SOXS −0,994 · GOOG/GOOGL +0,983   <- ugyanaz
+#   TQQQ/SOXL +0,966 · SOXL/AMD +0,946 · SPY/QQQ +0,930 · SNDK/MU +0,908
+#   QQQ/NVDA +0,896 · INTC/AMD +0,859 · AMD/MU +0,796                         <- rokon
+# A 0,97-es küszöb a két csoport között húzódik: a tőkeáttételes/inverz párokat és a
+# részvényosztályokat megfogja, a szektortársakat (pl. AMD + MU) NEM tiltja — az már
+# stratégiai döntés volna, amit előbb vissza kellene mérni.
+MAX_HOZAM_KORRELACIO = 0.97
+
+
+def kanonikus(symbol, alaptermek=None):
+    """A termék alaptermék-képviselője (TQQQ -> QQQ, SOXS -> SOXX, GOOG -> GOOGL).
+    Ismeretlen termék önmaga."""
+    if alaptermek is None:
+        import assets as _assets
+        alaptermek = getattr(_assets, "ALAPTERMEK", {})
+    return alaptermek.get(symbol, symbol)
+
+
+def hozam_korrelacio(a, b, n=120, min_n=30):
+    """Két termék gyertyánkénti hozamának korrelációja (Pearson ρ), vagy None.
+
+    a, b: OHLCV DataFrame ('timestamp' + 'close' oszloppal) VAGY időindexes záróár-Series.
+    Csak a mindkét terméknél meglévő gyertyákat veti össze (időbélyeg szerint),
+    az utolsó n hozamon. Kevés közös adat (< min_n) vagy nulla szórás -> None:
+    bizonytalan mérés alapján nem tiltunk.
     """
-    KORRELÁCIÓ-SZŰRŐ: egy korrelációs csoportból legfeljebb N pozíció lehet nyitva.
+    def _sorozat(x):
+        if x is None:
+            return None
+        if isinstance(x, pd.Series):
+            s = x
+        else:
+            if "close" not in x:
+                return None
+            idx = x["timestamp"] if "timestamp" in x else x.index
+            s = pd.Series(np.asarray(x["close"], dtype=float), index=pd.Index(idx))
+        s = s[~s.index.duplicated(keep="last")].sort_index()
+        return s.astype(float)
+
+    try:
+        sa, sb = _sorozat(a), _sorozat(b)
+        if sa is None or sb is None:
+            return None
+        egyutt = pd.concat([sa, sb], axis=1, join="inner").dropna()
+        hozam = egyutt.pct_change().replace([np.inf, -np.inf], np.nan).dropna().tail(n)
+        if len(hozam) < min_n:
+            return None
+        if hozam.iloc[:, 0].std() == 0 or hozam.iloc[:, 1].std() == 0:
+            return None
+        rho = float(hozam.iloc[:, 0].corr(hozam.iloc[:, 1]))
+        return rho if np.isfinite(rho) else None
+    except Exception:
+        return None
+
+
+def korrelacios_konfliktus(symbol, foglalt_symbolok, csoportok, max_egy_csoportbol=1,
+                           hozamok=None, max_korrelacio=None, alaptermek=None):
+    """
+    KORRELÁCIÓ-SZŰRŐ: ugyanarra a mozgásra ne nyíljon több pozíció.
 
     symbol: a belépni készülő termék. foglalt_symbolok: a már nyitott + a most
-    kiosztott pozíciók. csoportok: {csoportnév: [symbol, ...]}.
+    kiosztott (+ a függő belépővel foglalt) termékek. csoportok: {csoportnév: [symbol, ...]}.
+
+    Három szint, ebben a sorrendben:
+      1. AZONOS ALAPTERMÉK (assets.ALAPTERMEK): tőkeáttételes/inverz ETF és a
+         "sima" párja, részvényosztályok (SOXL+SOXS, QQQ+TQQQ, GOOG+GOOGL).
+         Iránytól függetlenül tilt: a második pozíció vagy megduplázza az elsőt,
+         vagy kioltja.
+      2. KORRELÁCIÓS CSOPORT: egy csoportból legfeljebb max_egy_csoportbol pozíció.
+         A tagságot az alaptermék-képviselő dönti el (a TQQQ a QQQ csoportjában van).
+      3. HOZAM-KORRELÁCIÓ (opcionális): ha hozamok = {symbol: df} és max_korrelacio
+         meg van adva, |ρ| >= max_korrelacio esetén tilt. Ez fogja meg a térképen
+         nem szereplő párokat (új tőkeáttételes termékek, ADR-ek).
+
     Visszaad: (konfliktus_van_e, indoklás).
     """
+    foglalt = [s for s in (foglalt_symbolok or []) if s != symbol]
+    if not foglalt:
+        return False, ""
+
+    # 1) azonos alaptermék
+    alap = kanonikus(symbol, alaptermek)
+    import assets as _assets
+    inverz_halmaz = getattr(_assets, "INVERZ", set())
+    for s in sorted(foglalt):
+        if kanonikus(s, alaptermek) == alap:
+            inverz = [x for x in (symbol, s) if x in inverz_halmaz]
+            megj = f" — inverz termék: {', '.join(inverz)}" if inverz else ""
+            return True, f"azonos alaptermék ({alap}): már nyitva {s}{megj}"
+
+    # 2) korrelációs csoport — az alaptermék-képviselőn keresztül
     for nev, tagok in (csoportok or {}).items():
-        if symbol not in tagok:
+        if alap not in tagok:
             continue
-        azonos = [s for s in foglalt_symbolok if s in tagok and s != symbol]
+        azonos = [s for s in foglalt if kanonikus(s, alaptermek) in tagok]
         if len(azonos) >= max_egy_csoportbol:
             return True, f"korreláció ({nev}: már nyitva {', '.join(sorted(azonos))})"
+
+    # 3) hozam-korreláció
+    if hozamok and max_korrelacio is not None and max_korrelacio < 1.0:
+        sajat = hozamok.get(symbol)
+        for s in sorted(foglalt):
+            rho = hozam_korrelacio(sajat, hozamok.get(s))
+            if rho is not None and abs(rho) >= max_korrelacio:
+                return True, (f"hozam-korreláció ρ={rho:+.2f} a(z) {s} termékkel "
+                              f"(küszöb {max_korrelacio:.2f}) — gyakorlatilag ugyanaz a fogadás")
     return False, ""
 
 
@@ -356,6 +666,13 @@ def veto_dontes(a_dontes, a_pont, a_max_pont, b_dontes,
 
     Nagy meggyőződésnél (pontszám >= küszöb) az LLM puszta óvatoskodása
     (KIVÁRÁS) nem blokkol — csak a konkrét, ellentétes irányú döntése.
+
+    SKÁLÁZÁS (fontos a kapu/auto konfluencia-módokhoz): a küszöb a 6 pontos
+    skálához készült. A kapu+irányos modellben a maximum 3 — ott egy 5-ös küszöböt
+    SOHA nem lehetne elérni, így a vétó-mentesség némán kikapcsolna, és az LLM
+    puszta óvatoskodása még a tökéletes 3/3 jelzést is blokkolná. Ezért ha a
+    modell maximuma eltér 6-tól, a küszöböt ARÁNYOSAN skálázzuk
+    (pl. 5/6 -> 3/3-as skálán 2,5 -> a 3/3 vétó-mentes marad).
     Visszaad: (végleges_döntés, megjegyzés)
     """
     if a_dontes not in ("VÉTEL", "ELADÁS"):
@@ -363,7 +680,10 @@ def veto_dontes(a_dontes, a_pont, a_max_pont, b_dontes,
     if b_dontes is None:                       # nincs LLM a láncban
         return a_dontes, ""
 
-    nagy_meggyozodes = a_pont >= veto_bypass_kuszob
+    kuszob = veto_bypass_kuszob
+    if a_max_pont and a_max_pont != MAX_SCORE:
+        kuszob = veto_bypass_kuszob * (a_max_pont / MAX_SCORE)
+    nagy_meggyozodes = a_pont >= kuszob
     ellentmond = b_dontes in ("VÉTEL", "ELADÁS") and b_dontes != a_dontes
 
     if nagy_meggyozodes and not (ellentmond and veto_ellentmondas_blokkol):
@@ -389,6 +709,51 @@ def pozicio_meret(portfolio, price, atr, risk_pct, sl_atr,
     max_qty = int(portfolio * (max_position_pct / 100.0) // price) if price > 0 else 0
     qty = min(kockazat_qty, max_qty)
     return qty, kockazat_qty, max_qty, (qty < kockazat_qty)
+
+
+def ervenyes_trailing_stop(uj_stop, jelenlegi_ar, oldal, regi_stop, crypto=False):
+    """A trailing stopot a bróker által ELFOGADHATÓ tartományba vágja, és biztosítja,
+    hogy CSAK a nyereség irányába mozduljon.
+
+    MIÉRT: az Alpaca elutasítja a piaci ár túloldalára eső stopot
+    ("stop_loss.stop_price must be <= base_price - 0.01"). Ez akkor fordul elő, ha az
+    ár a chandelier-trail által kívánt szint alá esik (long) — ekkor a trail effektíve
+    kiütve. Ilyenkor a stopot a piac közelébe (ár ∓ 1 tick) vágjuk: érvényes lesz, és a
+    következő tick kiszállat — pontosan a trail szándéka szerint.
+
+    Visszaad: (ervenyes_stop, mozdithato). mozdithato=False, ha nem javítana a régin
+    (soha nem mozdítjuk a stopot rossz irányba)."""
+    lepes = 0.01 if not crypto else max(round(jelenlegi_ar * 5e-4, 8), 1e-6)
+    if oldal == "long":
+        s = min(uj_stop, jelenlegi_ar - lepes)
+        s = s if crypto else round(s, 2)
+        mozdithato = regi_stop is None or s > regi_stop
+    else:
+        s = max(uj_stop, jelenlegi_ar + lepes)
+        s = s if crypto else round(s, 2)
+        mozdithato = regi_stop is None or s < regi_stop
+    return s, mozdithato
+
+
+def tarthato_overnight(nyereseg_r, earnings_kozel, tartott_napok,
+                       min_nyereseg_r=1.0, max_napok=3):
+    """Eldönti, egy STOCK-pozíció a napvégi záráskor TARTHATÓ-e overnight (swing-mód).
+
+    A bevált swing-szabályok alapján (nem a 6/6 intraday él része — ez KÜLÖN, opcionális,
+    NEM visszamért üzemmód):
+      - CSAK erős NYERŐT tartunk (let winners run); a vesztest EOD-nál zárjuk.
+      - EARNINGS / bináris esemény előtt SOHA — a gap átugorhatja a stopot, ez a fő overnight-kockázat.
+      - MAX `max_napok` napig; utána kényszerzárás.
+    A bróker-oldali stop overnight is aktív marad, de a GAP ellen nem véd — ezért konzervatív.
+
+    Visszaad: (tartsuk_e: bool, indok: str)."""
+    if earnings_kozel:
+        return False, "earnings közel — overnight TILTOTT (gap-kockázat)"
+    if tartott_napok >= max_napok:
+        return False, f"elérte a max {max_napok} tartási napot — zárás"
+    if nyereseg_r < min_nyereseg_r:
+        return False, f"nem elég erős nyerő ({nyereseg_r:+.2f}R < {min_nyereseg_r}R) — EOD-zárás"
+    return True, f"erős nyerő ({nyereseg_r:+.2f}R) — tartás overnight (bróker-stop aktív, gap-kockázat!)"
 
 
 def ido_alapu_kilepes_sim(belepes_ido, most, max_perc):
@@ -426,6 +791,28 @@ def napi_limitek(portfolio, risk_pct, veszteseg_szorzo=3.0, cel_szorzo=4.0):
         "veszteseg_pct_tokebol": veszteseg_szorzo * risk_pct,
         "cel_pct_tokebol": cel_szorzo * risk_pct,
     }
+
+
+def profit_vedelem_stop(napi_pnl, napi_csucs, aktivalas_usd=150.0, megtart_pct=50.0):
+    """
+    NAPI PROFIT-VÉDŐ ('give-back') TRAILING STOP a teljes napi eredményre.
+
+    MIÉRT: 2026-07-24-én a nap +$498-ig ment, majd -$90-ra záródott — a nyereség
+    teljesen visszaesett. Ez a stop a NAPI CSÚCS-eredményhez húz egy követő szintet:
+    ha a profit a csúcs egy adott hányada alá esik, kiszállunk és leállítjuk a napot,
+    bezsebelve a maradékot.
+
+    napi_pnl:      a nap aktuális eredménye ($)
+    napi_csucs:    a nap eddigi legmagasabb eredménye ($)
+    aktivalas_usd: e profit FELETT élesedik a védelem (alatta hagyjuk lélegezni)
+    megtart_pct:   a csúcs ennyi %-át tartjuk meg (50 -> a csúcs fele alá esve kiszáll)
+
+    Visszaad: (kiszallas, kuszob) — kiszallas True, ha zárni és leállni kell aznapra.
+    """
+    if napi_csucs is None or napi_csucs < aktivalas_usd or napi_csucs <= 0:
+        return False, None            # a védelem még nem élesedett
+    kuszob = napi_csucs * (megtart_pct / 100.0)
+    return (napi_pnl <= kuszob), round(kuszob, 2)
 
 
 def toke_szukseglet(napi_cel, trades_per_day=2, win_rate=0.45, rr=2.0,

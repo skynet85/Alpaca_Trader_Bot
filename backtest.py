@@ -44,6 +44,7 @@ def fetch_data(symbol, days, timeframe_str, end=None):
                                  api_key=ALPACA_API_KEY, secret_key=ALPACA_SECRET_KEY)
     tf = {"day": TimeFrame.Day, "hour": TimeFrame.Hour,
           "15min": TimeFrame(15, TimeFrameUnit.Minute),
+          "5min": TimeFrame(5, TimeFrameUnit.Minute),
           "minute": TimeFrame.Minute}[timeframe_str]
     client = StockHistoricalDataClient(api_key=ALPACA_API_KEY, secret_key=ALPACA_SECRET_KEY)
     start = datetime.now() - timedelta(days=days)
@@ -285,7 +286,7 @@ def main():
     p.add_argument("--max-bars", type=int, default=0, help="Időalapú kilépés N gyertya után (0 = ki)")
     p.add_argument("--no-short", action="store_true")
     p.add_argument("--session-filter", action="store_true",
-                   help="Csak NY idő szerint 10:00–15:30 között enged belépést (daytrade)")
+                   help="Csak NY idő szerint 10:00–14:00 között enged belépést (daytrade)")
     p.add_argument("--napi-cel", type=float, default=0.0,
                    help="Napi profitcél USD-ben — elérése után aznap nincs új belépés (0 = ki)")
     p.add_argument("--napi-max-veszteseg", type=float, default=0.0,
