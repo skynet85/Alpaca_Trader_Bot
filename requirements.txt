@@ -4,22 +4,22 @@
 #     python -m venv venv && venv\Scripts\activate && pip install -r requirements.txt
 
 # --- Kereskedés és adat (a venv-ben telepített, rögzített verziók) ---
-alpaca-py==0.43.5
-pandas==3.0.3
-numpy==2.5.1
+alpaca-py==0.45.0
+pandas==3.1.2
+numpy==2.5.5
 requests==2.34.2
-python-dotenv==1.2.2
+python-dotenv==1.2.4
 
 # --- LLM ügynökök (connection.py -> LM Studio helyi szerver) ---
 # Az OpenAI SDK-t használjuk, de NEM az OpenAI felhőt: a base_url a helyi
 # LM Studio szerverre mutat, a kulcs dummy. Internet és OpenAI-fiók nem kell.
-openai>=1.40
+openai>=3.74.1
 
 # --- Felület (app.py, dashboard.py) ---
-streamlit>=1.40
-plotly>=5.24
+streamlit>=1.68.0
+plotly>=7.2.0
 streamlit-autorefresh>=1.0.1
 
 # --- Fejlesztés / tesztelés (opcionális) ---
 # pip install pytest
-pytest>=8.0
+pytest>=9.2.0
